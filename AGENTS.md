@@ -147,7 +147,14 @@ sys.exit(1 if fails else 0)
 PY
 ```
 
-## 4. Known Expected Quirks
+## 4. Run 8-Variant × 15-Mode Showdown
+
+```bash
+python3 scripts/showdown.py --out build/repro-bench.csv
+# Or skip PGO variants: python3 scripts/showdown.py --no-pgo
+```
+
+## 5. Known Expected Quirks
 
 - **CLI flags:** `--stl <path>` is required (not positional). `--simp-algo 0` selects RDP; `--simp-algo 1` selects VW.
 - **Blood `--lto=thin`:** Do not substitute `--lto=thin` for `--lto=full` when reproducing numbers — `0.0.19` regresses heavily on `GCODE-8T` with thin LTO.

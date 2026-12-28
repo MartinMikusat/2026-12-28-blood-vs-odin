@@ -7,6 +7,7 @@ Full reproducible "receipts" repo for the 130-wave overnight optimization sprint
 - `src/` + `main.blood` + `package.blood` — Blood `0.0.19` implementation (M1 + M2 + simplification + regions + M3 boolean/Vatti + walls/skins/infill + Klipper G-code emitter + full lookahead toolpath planner + `--direct` + `--tp-par` + `--no-hash`).
 - `odin_cmp/` — Exact algorithmic mirror in Odin (compiled with both upstream Odin+LLVM and `asgard-odin`).
 - `bench_cmp/` — Repo-local parity verifier and benchmark helper (uses `models/` and `build/f_*`).
+- `scripts/showdown.py` — Repeatable 8-variant × 15-core-mode showdown runner comparing against `data/w130-bench.csv`.
 - `bin/asgard-odin` — Prebuilt standalone macOS ARM64 `asgard-odin` binary (`a3f5cf331`, links only against Apple system frameworks), plus `bin/asgard-odin.build.json` and `bin/asgard-odin.sha256`. *(The `hw_asgard` compiler source remains in a private repository; `asgard-odin` needs `ODIN_ROOT` pointing at an upstream Odin standard-library checkout.)*
 - `models/` — 6 binary STL fixtures that fit cleanly under GitHub's file limits (`Su_Laegildah_Low.stl`, `benchy.stl`, `all-in-one-test.stl`, `spiral-vase-smooth.stl`, `spiral-vase.stl`, `stanford-bunny.stl`).
 - `RESULTS.md` — Authoritative W130 8-variant × 15-mode + `245 MB Diaggihl` showdown tables, W111–W130 progression log, reverted experiments, and known compiler gaps.
