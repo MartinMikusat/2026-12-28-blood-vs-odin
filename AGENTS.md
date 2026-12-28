@@ -1,6 +1,6 @@
 # AGENTS.md — Setup & Validation Guide
 
-Use this checklist to clone, build, verify `0-ULP` parity, and reproduce benchmarks in `2026-12-28-blood-vs-odin`.
+Use this checklist to clone, build, compare output hashes and counts, and reproduce benchmarks in `2026-12-28-blood-vs-odin`.
 
 ## Prerequisites
 
@@ -89,62 +89,7 @@ blood build --release --opt=3 --lto=full --pgo=use=build/f_blood_pgo.profdata -o
 blood test
 
 # Bundled 6-model x 6-mode + M3 parity check (114 runs total; 0 mismatches expected)
-python3 - <<'PY'
-import subprocess, re, sys
-from pathlib import Path
-
-bins = {
-    'LLVM': './build/f_llvm_nb_lto',
-    'ASG':  './build/f_asg_nb_lto',
-    'BLD':  './build/f_blood_opt3lto',
-}
-stls = sorted(str(p) for p in Path('models').glob('*.stl'))
-modes = [
-    ['--e32', '--threads', '8', '--iters', '1'],
-    ['--tp-par', '--no-hash', '--threads', '8', '--iters', '1'],
-    ['--tp-par', '--threads', '8', '--iters', '1'],
-    ['--gcode', '--threads', '8', '--iters', '1'],
-    ['--simplify', '--simp-algo', '0', '--tp-par', '--no-hash', '--threads', '8', '--iters', '1'],
-    ['--simplify', '--simp-algo', '1', '--tp-par', '--no-hash', '--threads', '8', '--iters', '1'],
-]
-keys = {
-    'layers','regions','holes','wall_segs','infill_segs','gcode_bytes','gcode_cmds',
-    'tp_moves','print_time_us','tris','pairs','segs','kept','collapsed','topo_verts',
-    'topo_paths','simp_paths','simp_rb','geom_hash','reg_hash','wall_hash','infill_hash',
-    'gcode_hash','tp_hash','bool_hash','vatti_hash','ok',
-}
-
-def sig(text):
-    lines = [l for l in text.splitlines() if re.match(r'^(e32|gcode|m3_bench|m3_real) ', l)]
-    if not lines: return ''
-    parts = [p for p in lines[-1].split() if '=' in p and p.split('=',1)[0] in keys]
-    return ' '.join(sorted(parts))
-
-cases = [(f'{Path(s).name}:{i}', ['--stl', s] + m) for s in stls for i, m in enumerate(modes)]
-cases += [
-    ('m3-bench', ['--m3-bench', '--iters', '20']),
-    ('m3-real-benchy', ['--stl', 'models/benchy.stl', '--m3-real', '--iters', '5']),
-]
-
-total = fails = 0
-for label, args in cases:
-    ref = None
-    for name, b in bins.items():
-        total += 1
-        p = subprocess.run([b] + args, capture_output=True, text=True)
-        s = sig(p.stdout + '\n' + p.stderr)
-        if p.returncode != 0 or not s:
-            print(f'FAIL {label} {name}: rc={p.returncode}')
-            fails += 1
-            continue
-        if ref is None:
-            ref = s
-        elif s != ref:
-            print(f'MISMATCH {label} {name}\n  REF: {ref}\n  GOT: {s}')
-            fails += 1
-print(f'MATRIX_SUMMARY total={total} fail={fails}')
-sys.exit(1 if fails else 0)
-PY
+python3 scripts/parity.py
 ```
 
 ## 4. Run 8-Variant × 15-Mode Showdown
@@ -154,7 +99,16 @@ python3 scripts/showdown.py --out build/repro-bench.csv
 # Or skip PGO variants: python3 scripts/showdown.py --no-pgo
 ```
 
-## 5. Known Expected Quirks
+## 5. Optional geometry verifier
+
+After building the PGO variants, run the smaller verifier for E32 and fused geometry at one and eight threads. It compares six builds on six models plus a synthetic fixture. It does not cover G-code or toolpaths.
+
+```bash
+"$ODIN_BIN" build bench_cmp -out:build/bench_cmp
+./build/bench_cmp --verify
+```
+
+## 6. Known Expected Quirks
 
 - **CLI flags:** `--stl <path>` is required (not positional). `--simp-algo 0` selects RDP; `--simp-algo 1` selects VW.
 - **Blood `--lto=thin`:** Do not substitute `--lto=thin` for `--lto=full` when reproducing numbers — `0.0.19` regresses heavily on `GCODE-8T` with thin LTO.

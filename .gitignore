@@ -7,3 +7,4 @@ build/
 *.tmp
 pgo_asg/
 pgo_blood/
+__pycache__/

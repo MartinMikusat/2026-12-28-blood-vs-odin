@@ -44,10 +44,13 @@ MODES = [
     ("T5-M3-REAL-BE-20", ["--stl", BE, "--m3-real", "--iters", "20"]),
 ]
 
-HASH_KEYS = {
-    "geom_hash", "reg_hash", "wall_hash", "infill_hash", "gcode_hash", "tp_hash",
-    "bool_hash", "vatti_hash", "topo_hash", "layers", "regions", "holes",
-    "wall_segs", "infill_segs", "gcode_bytes", "gcode_cmds", "tp_moves", "print_time_us", "ok",
+REQUIRED = {
+    "fused": {"snap_hash", "topo_hash", "max_err_bits", "layers"},
+    "e32": {"geom_hash", "layers", "topo_paths"},
+    "gcode": {"geom_hash", "reg_hash", "wall_hash", "infill_hash", "gcode_hash",
+              "tp_hash", "rb_rc", "tp_moves", "print_time_us", "gcode_bytes"},
+    "m3_bench": {"bool_hash", "vatti_hash"},
+    "m3_real": {"bool_hash", "vatti_hash", "mismatches"},
 }
 
 RE_INS = re.compile(r"^\s*(\d+)\s+instructions retired", re.M)
@@ -56,23 +59,28 @@ RE_RSS = re.compile(r"^\s*(\d+)\s+maximum resident set size", re.M)
 RE_TOT = re.compile(r"total_us=([0-9.]+)")
 
 
-def signature(text: str) -> str:
-    lines = [l for l in text.splitlines() if re.match(r"^(e32|gcode|fused|m3_bench|m3_real) ", l)]
-    if not lines:
+def signature(text, args):
+    kind = next((k for k in REQUIRED if "--" + k.replace("_", "-") in args), "gcode")
+    lines = [line for line in text.splitlines() if line.startswith(kind + " ")]
+    if len(lines) != 1:
         return ""
-    return " ".join(sorted(p for p in lines[-1].split() if "=" in p and p.split("=", 1)[0] in HASH_KEYS))
+    fields = dict(p.split("=", 1) for p in lines[0].split() if "=" in p)
+    required = REQUIRED[kind]
+    if "--simplify" in args:
+        required = required | {"simp_paths", "simp_rb"}
+    if not all(fields.get(key) for key in required):
+        return ""
+    if any(fields.get(k, "0") != "0" for k in ("rb_rc", "mismatches")):
+        return ""
+    # Include deterministic output fields, including print_time_us (simulated time).
+    return " ".join(sorted(f"{k}={v}" for k, v in fields.items()
+                           if k != "fixture" and (k == "print_time_us" or not k.endswith("_us"))))
 
 
-def family_counts(counts: dict[str, int]) -> dict[str, int]:
-    fam = {"LLVM": 0, "ASG": 0, "BLOOD": 0}
-    for name, n in counts.items():
-        if name.startswith("LLVM"):
-            fam["LLVM"] += n
-        elif name.startswith("ASG"):
-            fam["ASG"] += n
-        elif name.startswith("BLOOD"):
-            fam["BLOOD"] += n
-    return fam
+def winners(rows, index):
+    low = min(row[index] for row in rows)
+    families = {row[1].split("-")[0] for row in rows if row[index] == low}
+    return next(iter(families)) if len(families) == 1 else "tie"
 
 
 def main() -> int:
@@ -90,8 +98,8 @@ def main() -> int:
         return 1
 
     modes = [m for m in MODES if not args.mode or m[0] in args.mode]
-    if not modes:
-        print("No matching modes selected.", file=sys.stderr)
+    if set(args.mode) - {m[0] for m in modes}:
+        print("Unknown mode requested.", file=sys.stderr)
         return 1
 
     ref = {}
@@ -100,6 +108,15 @@ def main() -> int:
         with ref_path.open() as f:
             for r in csv.DictReader(f):
                 ref[(r["mode"], r["build"])] = r
+
+    for mode, _ in modes:
+        for build, _ in bins:
+            record = ref.get((mode, build))
+            if not record or any(int(record.get(k) or 0) <= 0 for k in ("instructions", "cycles")):
+                print(f"Missing reference data for {mode} {build}", file=sys.stderr)
+                return 1
+    if args.out and Path(args.out).resolve() == ref_path.resolve():
+        parser.error("Choose an output path different from the reference CSV")
 
     rows = []
     run_fails = 0
@@ -113,9 +130,9 @@ def main() -> int:
                 print(f"RUN_FAIL {mname} {bname}: rc={p.returncode}", file=sys.stderr)
                 run_fails += 1
                 continue
-            sig = signature(p.stdout)
+            sig = signature(p.stdout, margs)
             if not sig:
-                print(f"NO_HASH {mname} {bname}", file=sys.stderr)
+                print(f"INVALID_RESULT {mname} {bname}", file=sys.stderr)
                 parity_fails += 1
             elif ref_sig is None:
                 ref_sig = sig
@@ -131,9 +148,16 @@ def main() -> int:
             cyc = int(mc.group(1)) if mc else 0
             rss = round(int(mr.group(1)) / (1024 * 1024)) if mr else 0
             tot = float(mt.group(1)) if mt else None
+            if min(ins, cyc, rss) <= 0 or (mname.startswith("T4") and not tot):
+                print(f"MISSING_METRIC {mname} {bname}", file=sys.stderr)
+                run_fails += 1
+                continue
             rows.append((mname, bname, ins, cyc, rss, tot))
 
     print(f"SHOWDOWN_PARITY runs={len(rows)} run_fails={run_fails} parity_fails={parity_fails}")
+
+    if run_fails or parity_fails:
+        return 1
 
     if ref:
         max_ins = (0.0, "", "")
@@ -151,24 +175,14 @@ def main() -> int:
         print(f"max |ins delta| vs {args.ref}: {max_ins[0]:+.2f}% ({max_ins[1]} {max_ins[2]})")
         print(f"max |cyc delta| vs {args.ref}: {max_cyc[0]:+.2f}% ({max_cyc[1]} {max_cyc[2]})")
 
-    ins_wins: dict[str, int] = {}
-    cyc_wins: dict[str, int] = {}
-    rss_wins: dict[str, int] = {}
-    for mname, _ in modes:
-        mrows = [r for r in rows if r[0] == mname and r[2] > 0]
-        if not mrows:
-            continue
-        iw = min(mrows, key=lambda r: r[2])[1]
-        cw = min(mrows, key=lambda r: r[3])[1]
-        rw = min(mrows, key=lambda r: r[4])[1]
-        ins_wins[iw] = ins_wins.get(iw, 0) + 1
-        cyc_wins[cw] = cyc_wins.get(cw, 0) + 1
-        rss_wins[rw] = rss_wins.get(rw, 0) + 1
-
-    print(f"WINNER_COUNTS ({len(modes)} modes):")
-    print("  INS:", family_counts(ins_wins), ins_wins)
-    print("  CYC:", family_counts(cyc_wins), cyc_wins)
-    print("  RSS:", family_counts(rss_wins), rss_wins)
+    print(f"WINNER_COUNTS ({len(modes)} modes, outright family wins):")
+    for i, label in enumerate(("INS", "CYC", "RSS", "TOTAL_US"), 2):
+        counts = dict.fromkeys(("LLVM", "ASG", "BLOOD", "tie"), 0)
+        for mode, _ in modes:
+            group = [r for r in rows if r[0] == mode and r[i] is not None]
+            if group:
+                counts[winners(group, i)] += 1
+        print(f"  {label}:", counts)
 
     if args.out:
         out_path = Path(args.out)
@@ -180,7 +194,7 @@ def main() -> int:
                 w.writerow([m, b, ins, cyc, rss, f"{tot:.3f}" if tot is not None else ""])
         print(f"Wrote {out_path}")
 
-    return 1 if (run_fails or parity_fails) else 0
+    return 0
 
 
 if __name__ == "__main__":

@@ -98,7 +98,7 @@ base_name :: proc(path: string) -> string {
 run_one :: proc(v: Variant, mode, fixture: string, threads, iters: int) -> (string, bool) {
 	fix_arg := fixture == "synthetic" ? "--synthetic" : fmt.tprintf("--stl '%s'", fixture)
 	env := v.is_blood ? fmt.tprintf("BLOOD_THREADS=%d ", threads) : ""
-	cmd := fmt.tprintf("%s'%s' %s --threads %d --iters %d %s 2>/dev/null", env, v.bin, mode, threads, iters, fix_arg)
+	cmd := fmt.tprintf("%s'%s' %s --threads %d --iters %d %s", env, v.bin, mode, threads, iters, fix_arg)
 	out, ok := run_shell(cmd)
 	if !ok {
 		return "", false
@@ -110,16 +110,13 @@ run_one :: proc(v: Variant, mode, fixture: string, threads, iters: int) -> (stri
 	return line, len(line) > 0
 }
 
-check_parity :: proc(mode: string, threads: int, fused_par: bool) -> bool {
-	fmt.printf("\n=== PARITY %d/%d: %s threads=%d ===\n", len(FIXTURES), len(FIXTURES), mode, threads)
+check_parity :: proc(mode: string, threads: int) -> bool {
+	fmt.printf("\n=== PARITY %d fixtures, %d builds: %s threads=%d ===\n", len(FIXTURES), len(DEFAULT_VARIANTS), mode, threads)
 	for fix in FIXTURES {
 		ref_hash := ""
 		ref_snap := ""
 		ref_err := ""
 		for v in DEFAULT_VARIANTS {
-			if mode == "--fused" && threads > 1 && !v.is_blood && !fused_par {
-				continue
-			}
 			if !os.exists(v.bin) {
 				fmt.eprintf("MISSING bin: %s\n", v.bin)
 				return false
@@ -166,20 +163,17 @@ check_parity :: proc(mode: string, threads: int, fused_par: bool) -> bool {
 	return true
 }
 
-bench_models :: proc(mode: string, threads, iters: int, fused_par: bool) {
+bench_models :: proc(mode: string, threads, iters: int) {
 	load, _ := run_shell("sysctl -n vm.loadavg")
 	fmt.printf("\n=== BENCH %s T=%d iters=%d load=%s ===\n", mode, threads, iters, strings.trim_space(load))
 	fmt.printf("| Model | Variant | `p1_us` | `p2_us` | `topo_us` | `comb_us` |\n")
 	fmt.printf("|---|---|---:|---:|---:|---:|\n")
 	for fix in LARGE_MODELS {
 		for v in DEFAULT_VARIANTS {
-			if mode == "--fused" && threads > 1 && !v.is_blood && !fused_par {
-				continue
-			}
 			line, ok := run_one(v, mode, fix, threads, iters)
-			if !ok {
-				fmt.printf("| %s | %s | FAIL | - | - | - |\n", base_name(fix), v.name)
-				continue
+			if !ok || kv_get(line, "comb_us") == "" {
+				fmt.eprintf("FAIL %s %s %s (T=%d)\n", v.name, mode, base_name(fix), threads)
+				os.exit(1)
 			}
 			p1 := kv_get(line, "p1_us")
 			p2 := kv_get(line, "p2_us")
@@ -193,7 +187,6 @@ bench_models :: proc(mode: string, threads, iters: int, fused_par: bool) {
 main :: proc() {
 	do_verify := false
 	do_bench := false
-	fused_par := false
 	iters := 5
 	for i := 1; i < len(os.args); i += 1 {
 		switch os.args[i] {
@@ -202,7 +195,7 @@ main :: proc() {
 		case "--bench":
 			do_bench = true
 		case "--fused-par":
-			fused_par = true
+			continue // Compatibility flag. Fused 8T always includes every build.
 		case "--iters":
 			i += 1
 			if i >= len(os.args) {
@@ -225,16 +218,16 @@ main :: proc() {
 	}
 	t0 := time.tick_now()
 	if do_verify {
-		if !check_parity("--e32", 1, fused_par) { os.exit(1) }
-		if !check_parity("--e32", 8, fused_par) { os.exit(1) }
-		if !check_parity("--fused", 1, fused_par) { os.exit(1) }
-		if !check_parity("--fused", 8, fused_par) { os.exit(1) }
+		if !check_parity("--e32", 1) { os.exit(1) }
+		if !check_parity("--e32", 8) { os.exit(1) }
+		if !check_parity("--fused", 1) { os.exit(1) }
+		if !check_parity("--fused", 8) { os.exit(1) }
 	}
 	if do_bench {
-		bench_models("--e32", 1, iters, fused_par)
-		bench_models("--e32", 8, iters, fused_par)
-		bench_models("--fused", 1, iters, fused_par)
-		bench_models("--fused", 8, iters, fused_par)
+		bench_models("--e32", 1, iters)
+		bench_models("--e32", 8, iters)
+		bench_models("--fused", 1, iters)
+		bench_models("--fused", 8, iters)
 	}
 	elapsed := time.duration_seconds(time.tick_diff(t0, time.tick_now()))
 	fmt.printf("\nDone in %.2fs\n", elapsed)
