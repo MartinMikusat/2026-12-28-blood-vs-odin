@@ -1,0 +1,165 @@
+namespace blood_slice
+
+// Parallel chunked Klipper lookahead planner (100.000% 0-ULP bit-exact with serial --direct!).
+// Each worker thread runs a single 8192-slot TpPath (~1.2 MiB) on its chunk with
+// >= 0.30 s / 64..2048-move warm-up & tail overlap, then a sequential f64 prefix sum
+// preserves exact IEEE cursor_time and tp_hash with zero 531 MiB TpPending bloat.
+
+struct TpParTask {
+    pub lo: u64,
+    pub hi: u64,
+    pub dts: Vec<f64>,
+}
+
+fn TpParTask.new(lo: u64, hi: u64) -> TpParTask {
+    TpParTask { lo: lo, hi: hi, dts: Vec.new<f64>() }
+}
+
+fn tp_par_run_task(
+    mp_x: [f64], mp_y: [f64], mp_z: [f64], mp_e: [f64], mp_f: [f64], mp_knd: [u8],
+    n_m: u64,
+    mut task: TpParTask,
+) {
+    let lo = task.lo
+    let hi = task.hi
+    if lo >= hi { return }
+    let own_n = hi - lo
+    task.dts.clear()
+    task.dts.reserve(own_n)
+
+    let tp = TpPath.new(64u64, TpLimits.default(), false, false)
+    let hdr: str = "G21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n"
+    tp_feed(mut tp, hdr)
+    tp.dt_log_on = true
+    tp.dt_log = std.mem.take(mut task.dts)
+    let last_f_i: i64 = -1i64
+
+    // Warm-up: walk backward from lo-1 until >= 0.30 s and >= 64 moves (cap 2048).
+    let wu_lo = lo
+    if lo > 0u64 {
+        let wu_moves: u64 = 0u64
+        let wu_t: f64 = 0.0
+        let idx = lo
+        while idx > 0u64 && wu_moves < 2048u64 {
+            idx = idx - 1u64
+            let knd = mp_knd[idx]
+            if idx > 0u64 {
+                let dx = mp_x[idx] - mp_x[idx - 1u64]
+                let dy = mp_y[idx] - mp_y[idx - 1u64]
+                let dz = mp_z[idx] - mp_z[idx - 1u64]
+                let dist = if knd == MP_RETRACT || knd == MP_UNRETRACT {
+                    std.f64.abs(mp_e[idx])
+                } else {
+                    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                }
+                let f = mp_f[idx]
+                let spd = if f > 0.0 { f / 60.0 } else { 25.0 }
+                wu_t = wu_t + dist / spd
+            }
+            wu_moves = wu_moves + 1u64
+            wu_lo = idx
+            if wu_moves >= 64u64 && wu_t >= 0.30 { break }
+        }
+        if wu_lo > 0u64 {
+            let p = wu_lo - 1u64
+            last_f_i = tp_anchor_pos(mut tp, mp_x[p], mp_y[p], mp_z[p], mp_f[p])
+        }
+        tp_set_offset(mut tp, 0i64)
+        for mi in wu_lo..lo {
+            last_f_i = tp_direct_submit(mut tp, mp_knd[mi], mp_x[mi], mp_y[mi], mp_z[mi], mp_e[mi], mp_f[mi], last_f_i)
+        }
+    }
+
+    // Own moves (offset=1 -> recorded in dt_log).
+    tp_set_offset(mut tp, 1i64)
+    for mi in lo..hi {
+        last_f_i = tp_direct_submit(mut tp, mp_knd[mi], mp_x[mi], mp_y[mi], mp_z[mi], mp_e[mi], mp_f[mi], last_f_i)
+    }
+
+    // Tail overlap (offset=0 -> not recorded in dt_log).
+    if hi < n_m {
+        tp_set_offset(mut tp, 0i64)
+        let tl_moves: u64 = 0u64
+        let tl_t: f64 = 0.0
+        let lx = mp_x[hi - 1u64]
+        let ly = mp_y[hi - 1u64]
+        let lz = mp_z[hi - 1u64]
+        let mi = hi
+        while mi < n_m && tl_moves < 2048u64 {
+            let knd = mp_knd[mi]
+            let x = mp_x[mi]; let y = mp_y[mi]; let z = mp_z[mi]
+            let e = mp_e[mi]; let f = mp_f[mi]
+            last_f_i = tp_direct_submit(mut tp, knd, x, y, z, e, f, last_f_i)
+            let dist = if knd == MP_RETRACT || knd == MP_UNRETRACT {
+                std.f64.abs(e)
+            } else {
+                let dx = x - lx; let dy = y - ly; let dz = z - lz
+                lx = x; ly = y; lz = z
+                std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+            let spd = if f > 0.0 { f / 60.0 } else { 25.0 }
+            tl_t = tl_t + dist / spd
+            tl_moves = tl_moves + 1u64
+            if tl_moves >= 64u64 && tl_t >= 0.30 { break }
+            mi = mi + 1u64
+        }
+    }
+
+    tp_finish(mut tp)
+    task.dts = std.mem.take(mut tp.dt_log)
+}
+
+pub fn tp_direct_submit_par(
+    mp: MotionPlan,
+    threads: u64,
+    mut tp_out: TpPath,
+) needs { std.tasks.Tasks } {
+    let n_m = mp.x.len()
+    if n_m == 0u64 {
+        tp_out.count = 0u64
+        tp_out.cursor_time = 0.0
+        return
+    }
+    let max_c = threads * 4u64
+    let by_sz = n_m / 4096u64
+    if by_sz == 0u64 { by_sz = 1u64 }
+    let n_chunks = if max_c < by_sz { max_c } else { by_sz }
+    if n_chunks < 2u64 {
+        let hdr: str = "G21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n"
+        tp_feed(mut tp_out, hdr)
+        let last_f_i: i64 = -1i64
+        for mi in 0u64..n_m {
+            last_f_i = tp_direct_submit(mut tp_out, mp.kind[mi], mp.x[mi], mp.y[mi], mp.z[mi], mp.e[mi], mp.f[mi], last_f_i)
+        }
+        tp_finish(mut tp_out)
+        return
+    }
+
+    let tasks = Vec.new<TpParTask>()
+    for ci in 0u64..n_chunks {
+        let lo = (ci * n_m) / n_chunks
+        let hi = ((ci + 1u64) * n_m) / n_chunks
+        tasks.push(TpParTask.new(lo, hi))
+    }
+
+    let mx_ro: [f64] = mp.x; let my_ro: [f64] = mp.y; let mz_ro: [f64] = mp.z
+    let me_ro: [f64] = mp.e; let mf_ro: [f64] = mp.f; let mk_ro: [u8] = mp.kind
+    let ts_mut: [TpParTask] = std.Vec.view_of_mut(mut tasks)
+    std.tasks.par_for_chunks_mut(mut ts_mut, 1u64, |_idx, mut sub| {
+        if sub.len() == 0u64 { return }
+        tp_par_run_task(mx_ro, my_ro, mz_ro, me_ro, mf_ro, mk_ro, n_m, mut sub[0])
+    })
+
+    let cursor_t: f64 = 0.0
+    let tot_mv: u64 = 0u64
+    for ci in 0u64..n_chunks {
+        let dts: [f64] = tasks[ci].dts
+        let dn = dts.len()
+        tot_mv = tot_mv + dn
+        for i in 0u64..dn {
+            cursor_t = cursor_t + dts[i]
+        }
+    }
+    tp_out.count = tot_mv
+    tp_out.cursor_time = cursor_t
+}

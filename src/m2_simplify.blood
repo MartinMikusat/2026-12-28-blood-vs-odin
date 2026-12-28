@@ -1,0 +1,1999 @@
+namespace blood_slice
+
+// Port of hw_printer_m2_simplify (m2_simplify.an + m2_simplify_body.an).
+// All scratch/output slices of Simp_Ctx live in SimpCtx as Vec(T) so the
+// function bodies mirror the reference 1:1 without signature bloat.
+
+pub struct SimpCtx {
+    pub algorithm: i32,
+    pub tol_sq: f64,
+    pub max_area_um2: f64,
+    pub max_chord_sq: f64,
+
+    pub layer_path_offset: Vec<u32>,
+    pub layer_path_count: Vec<u32>,
+    pub vert_x: Vec<i64>,
+    pub vert_y: Vec<i64>,
+    pub vert_degree: Vec<u32>,
+    pub path_kind: Vec<u8>,
+    pub path_v_offset: Vec<u32>,
+    pub path_v_count: Vec<u32>,
+    pub path_s_offset: Vec<u32>,
+    pub path_s_count: Vec<u32>,
+    pub in_path_area_lo: Vec<u64>,
+    pub in_path_area_hi: Vec<i64>,
+    pub in_path_winding: Vec<i8>,
+    pub in_path_vidx: Vec<u32>,
+    pub in_path_sidx: Vec<u32>,
+
+    pub out_path_v_offset: Vec<u32>,
+    pub out_path_v_count: Vec<u32>,
+    pub out_path_s_offset: Vec<u32>,
+    pub out_path_s_count: Vec<u32>,
+    pub out_path_area_lo: Vec<u64>,
+    pub out_path_area_hi: Vec<i64>,
+    pub out_path_winding: Vec<i8>,
+    pub out_vidx: Vec<u32>,
+    pub out_sidx: Vec<u32>,
+    pub out_layer_v_start: Vec<u32>,
+    pub out_layer_v_count: Vec<u32>,
+    pub out_layer_vidx_start: Vec<u32>,
+    pub out_layer_vidx_count: Vec<u32>,
+    pub out_layer_sidx_start: Vec<u32>,
+    pub out_layer_sidx_count: Vec<u32>,
+    pub out_layer_verts: Vec<u32>,
+    pub out_layer_rolled_back: Vec<u8>,
+
+    pub pts_x: Vec<f64>,
+    pub pts_y: Vec<f64>,
+    pub keep: Vec<u8>,
+    pub stack_lo: Vec<u64>,
+    pub stack_hi: Vec<u64>,
+    pub link_prev: Vec<i32>,
+    pub link_next: Vec<i32>,
+    pub link_pos: Vec<i32>,
+    pub heap_area: Vec<f64>,
+    pub heap_idx: Vec<i32>,
+    pub v_seen: Vec<u32>,
+    pub v_remap: Vec<u32>,
+    pub orig_min_x: Vec<i64>,
+    pub orig_min_y: Vec<i64>,
+    pub orig_max_x: Vec<i64>,
+    pub orig_max_y: Vec<i64>,
+    pub prop_min_x: Vec<i64>,
+    pub prop_min_y: Vec<i64>,
+    pub prop_max_x: Vec<i64>,
+    pub prop_max_y: Vec<i64>,
+    pub sort_idx: Vec<u32>,
+    pub edge_min_x: Vec<i64>,
+    pub edge_max_x: Vec<i64>,
+    pub edge_min_y: Vec<i64>,
+    pub edge_max_y: Vec<i64>,
+    pub edge_ax: Vec<i64>,
+    pub edge_ay: Vec<i64>,
+    pub edge_bx: Vec<i64>,
+    pub edge_by: Vec<i64>,
+    pub edge_path: Vec<u32>,
+    pub edge_local: Vec<u32>,
+    pub edge_mod: Vec<u8>,
+    pub edge_order: Vec<u32>,
+
+    pub out_total_verts: u64,
+    pub out_total_vidx: u64,
+    pub out_total_sidx: u64,
+    pub out_simplified_paths: u64,
+    pub out_rolled_back_layers: u64,
+}
+
+pub fn SimpCtx.new() -> SimpCtx {
+    SimpCtx {
+        algorithm: 0i32,
+        tol_sq: 0.0,
+        max_area_um2: 0.0,
+        max_chord_sq: 0.0,
+
+        layer_path_offset: Vec.new<u32>(),
+        layer_path_count: Vec.new<u32>(),
+        vert_x: Vec.new<i64>(),
+        vert_y: Vec.new<i64>(),
+        vert_degree: Vec.new<u32>(),
+        path_kind: Vec.new<u8>(),
+        path_v_offset: Vec.new<u32>(),
+        path_v_count: Vec.new<u32>(),
+        path_s_offset: Vec.new<u32>(),
+        path_s_count: Vec.new<u32>(),
+        in_path_area_lo: Vec.new<u64>(),
+        in_path_area_hi: Vec.new<i64>(),
+        in_path_winding: Vec.new<i8>(),
+        in_path_vidx: Vec.new<u32>(),
+        in_path_sidx: Vec.new<u32>(),
+
+        out_path_v_offset: Vec.new<u32>(),
+        out_path_v_count: Vec.new<u32>(),
+        out_path_s_offset: Vec.new<u32>(),
+        out_path_s_count: Vec.new<u32>(),
+        out_path_area_lo: Vec.new<u64>(),
+        out_path_area_hi: Vec.new<i64>(),
+        out_path_winding: Vec.new<i8>(),
+        out_vidx: Vec.new<u32>(),
+        out_sidx: Vec.new<u32>(),
+        out_layer_v_start: Vec.new<u32>(),
+        out_layer_v_count: Vec.new<u32>(),
+        out_layer_vidx_start: Vec.new<u32>(),
+        out_layer_vidx_count: Vec.new<u32>(),
+        out_layer_sidx_start: Vec.new<u32>(),
+        out_layer_sidx_count: Vec.new<u32>(),
+        out_layer_verts: Vec.new<u32>(),
+        out_layer_rolled_back: Vec.new<u8>(),
+
+        pts_x: Vec.new<f64>(),
+        pts_y: Vec.new<f64>(),
+        keep: Vec.new<u8>(),
+        stack_lo: Vec.new<u64>(),
+        stack_hi: Vec.new<u64>(),
+        link_prev: Vec.new<i32>(),
+        link_next: Vec.new<i32>(),
+        link_pos: Vec.new<i32>(),
+        heap_area: Vec.new<f64>(),
+        heap_idx: Vec.new<i32>(),
+        v_seen: Vec.new<u32>(),
+        v_remap: Vec.new<u32>(),
+        orig_min_x: Vec.new<i64>(),
+        orig_min_y: Vec.new<i64>(),
+        orig_max_x: Vec.new<i64>(),
+        orig_max_y: Vec.new<i64>(),
+        prop_min_x: Vec.new<i64>(),
+        prop_min_y: Vec.new<i64>(),
+        prop_max_x: Vec.new<i64>(),
+        prop_max_y: Vec.new<i64>(),
+        sort_idx: Vec.new<u32>(),
+        edge_min_x: Vec.new<i64>(),
+        edge_max_x: Vec.new<i64>(),
+        edge_min_y: Vec.new<i64>(),
+        edge_max_y: Vec.new<i64>(),
+        edge_ax: Vec.new<i64>(),
+        edge_ay: Vec.new<i64>(),
+        edge_bx: Vec.new<i64>(),
+        edge_by: Vec.new<i64>(),
+        edge_path: Vec.new<u32>(),
+        edge_local: Vec.new<u32>(),
+        edge_mod: Vec.new<u8>(),
+        edge_order: Vec.new<u32>(),
+
+        out_total_verts: 0u64,
+        out_total_vidx: 0u64,
+        out_total_sidx: 0u64,
+        out_simplified_paths: 0u64,
+        out_rolled_back_layers: 0u64,
+    }
+}
+
+// --- scratch growth (Vec has no resize; push up to the needed length) ---
+
+fn s_grow_keep(mut ctx: SimpCtx, n: u64) {
+    if ctx.keep.len() < n { ctx.keep.reserve(n - ctx.keep.len()) }
+    while ctx.keep.len() < n { ctx.keep.push(0u8) }
+}
+
+fn s_grow_pts(mut ctx: SimpCtx, n: u64) {
+    if ctx.pts_x.len() < n { ctx.pts_x.reserve(n - ctx.pts_x.len()) }
+    while ctx.pts_x.len() < n { ctx.pts_x.push(0.0) }
+    if ctx.pts_y.len() < n { ctx.pts_y.reserve(n - ctx.pts_y.len()) }
+    while ctx.pts_y.len() < n { ctx.pts_y.push(0.0) }
+}
+
+fn s_grow_rdp(mut ctx: SimpCtx, n: u64) {
+    s_grow_keep(mut ctx, n)
+    let cap = n + 2u64
+    if ctx.stack_lo.len() < cap { ctx.stack_lo.reserve(cap - ctx.stack_lo.len()) }
+    while ctx.stack_lo.len() < cap { ctx.stack_lo.push(0u64) }
+    if ctx.stack_hi.len() < cap { ctx.stack_hi.reserve(cap - ctx.stack_hi.len()) }
+    while ctx.stack_hi.len() < cap { ctx.stack_hi.push(0u64) }
+}
+
+fn s_grow_vw(mut ctx: SimpCtx, n: u64) {
+    s_grow_keep(mut ctx, n)
+    if ctx.link_prev.len() < n { ctx.link_prev.reserve(n - ctx.link_prev.len()) }
+    while ctx.link_prev.len() < n { ctx.link_prev.push(0i32) }
+    if ctx.link_next.len() < n { ctx.link_next.reserve(n - ctx.link_next.len()) }
+    while ctx.link_next.len() < n { ctx.link_next.push(0i32) }
+    if ctx.link_pos.len() < n { ctx.link_pos.reserve(n - ctx.link_pos.len()) }
+    while ctx.link_pos.len() < n { ctx.link_pos.push(0i32) }
+    if ctx.heap_area.len() < n { ctx.heap_area.reserve(n - ctx.heap_area.len()) }
+    while ctx.heap_area.len() < n { ctx.heap_area.push(0.0) }
+    if ctx.heap_idx.len() < n { ctx.heap_idx.reserve(n - ctx.heap_idx.len()) }
+    while ctx.heap_idx.len() < n { ctx.heap_idx.push(0i32) }
+}
+
+fn s_grow_emit(mut ctx: SimpCtx, v_cnt: u64, s_cnt: u64, vidx_end: u64, sidx_end: u64) {
+    s_grow_keep(mut ctx, v_cnt)
+    s_grow_pts(mut ctx, v_cnt)
+    while ctx.out_vidx.len() < vidx_end { ctx.out_vidx.push(0u32) }
+    while ctx.out_sidx.len() < sidx_end { ctx.out_sidx.push(0u32) }
+}
+
+fn s_is_nan_f64(x: f64) -> bool {
+    !(x == x)
+}
+
+fn s_is_inf_f64(x: f64) -> bool {
+    if !(x == x) { return false }
+    (x * 0.0) != 0.0
+}
+
+// --- exact predicates ---
+
+@inline(always)
+fn s_signs_opp(a: i8, b: i8) -> bool {
+    (a == -1i8 && b == 1i8) || (a == 1i8 && b == -1i8)
+}
+
+@inline
+fn s_seg_intersect(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, dx: i64, dy: i64) -> bool {
+    let ab_min_x = ax
+    let ab_max_x = bx
+    if bx < ax {
+        ab_min_x = bx
+        ab_max_x = ax
+    }
+    let ab_min_y = ay
+    let ab_max_y = by
+    if by < ay {
+        ab_min_y = by
+        ab_max_y = ay
+    }
+    let cd_min_x = cx
+    let cd_max_x = dx
+    if dx < cx {
+        cd_min_x = dx
+        cd_max_x = cx
+    }
+    let cd_min_y = cy
+    let cd_max_y = dy
+    if dy < cy {
+        cd_min_y = dy
+        cd_max_y = cy
+    }
+    if ab_max_x < cd_min_x || cd_max_x < ab_min_x ||
+       ab_max_y < cd_min_y || cd_max_y < ab_min_y {
+        return false
+    }
+    let o0 = orient_2d(ax, ay, bx, by, cx, cy)
+    let o1 = orient_2d(ax, ay, bx, by, dx, dy)
+    if o0 == o1 && o0 != 0i8 { return false }
+    let o2 = orient_2d(cx, cy, dx, dy, ax, ay)
+    let o3 = orient_2d(cx, cy, dx, dy, bx, by)
+    if o2 == o3 && o2 != 0i8 {
+        if o0 == 0i8 {
+            if point_on_seg(cx, cy, ax, ay, bx, by) { return true }
+        }
+        if o1 == 0i8 {
+            if point_on_seg(dx, dy, ax, ay, bx, by) { return true }
+        }
+        return false
+    }
+    if o0 == 0i8 {
+        if point_on_seg(cx, cy, ax, ay, bx, by) { return true }
+    }
+    if o1 == 0i8 {
+        if point_on_seg(dx, dy, ax, ay, bx, by) { return true }
+    }
+    if o2 == 0i8 {
+        if point_on_seg(ax, ay, cx, cy, dx, dy) { return true }
+    }
+    if o3 == 0i8 {
+        if point_on_seg(bx, by, cx, cy, dx, dy) { return true }
+    }
+    s_signs_opp(o0, o1) && s_signs_opp(o2, o3)
+}
+
+@inline(always)
+fn s_bounds_overlap(ax0: i64, ay0: i64, ax1: i64, ay1: i64, bx0: i64, by0: i64, bx1: i64, by1: i64) -> bool {
+    !(ax1 < bx0 || bx1 < ax0 || ay1 < by0 || by1 < ay0)
+}
+
+@inline
+fn s_point_in_poly_in(ctx: SimpCtx, base: u64, cnt: u64, px: i64, py: i64) -> i32 {
+    if cnt == 0u64 { return 0i32 }
+    let in_path_vidx: [u32] = ctx.in_path_vidx.view_of()
+    let path_vidx: [u32] = in_path_vidx[base..(base + cnt)]
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    let vi0 = path_vidx[0u64].to_u64()
+    let first_x = vert_x[vi0]
+    let first_y = vert_y[vi0]
+    let above_first: bool = first_y > py
+    let ax = first_x
+    let ay = first_y
+    let above_a: bool = above_first
+    let inside: bool = false
+    for i in 1u64..cnt {
+        let vib = path_vidx[i].to_u64()
+        let bx = vert_x[vib]
+        let by = vert_y[vib]
+        let above_b: bool = by > py
+        if above_a == above_b {
+            if (ax == px && ay == py) || (bx == px && by == py) {
+                return 2i32
+            }
+            if ay == py && by == py {
+                if point_on_seg(px, py, ax, ay, bx, by) { return 2i32 }
+            }
+        } else {
+            let min_x = ax
+            let max_x = bx
+            if bx < ax {
+                min_x = bx
+                max_x = ax
+            }
+            if max_x >= px {
+                if min_x > px {
+                    inside = !inside
+                } else {
+                    let o = orient_2d(ax, ay, bx, by, px, py)
+                    if o == 0i8 { return 2i32 }
+                    if (by > ay && o == 1i8) || (by < ay && o == -1i8) {
+                        inside = !inside
+                    }
+                }
+            }
+        }
+        ax = bx
+        ay = by
+        above_a = above_b
+    }
+    let bx = first_x
+    let by = first_y
+    let above_b: bool = above_first
+    if above_a == above_b {
+        if (ax == px && ay == py) || (bx == px && by == py) {
+            return 2i32
+        }
+        if ay == py && by == py {
+            if point_on_seg(px, py, ax, ay, bx, by) { return 2i32 }
+        }
+    } else {
+        let min_x = ax
+        let max_x = bx
+        if bx < ax {
+            min_x = bx
+            max_x = ax
+        }
+        if max_x >= px {
+            if min_x > px {
+                inside = !inside
+            } else {
+                let o = orient_2d(ax, ay, bx, by, px, py)
+                if o == 0i8 { return 2i32 }
+                if (by > ay && o == 1i8) || (by < ay && o == -1i8) {
+                    inside = !inside
+                }
+            }
+        }
+    }
+    if inside { return 1i32 }
+    0i32
+}
+
+@inline
+fn s_point_in_poly_out(ctx: SimpCtx, base: u64, cnt: u64, px: i64, py: i64) -> i32 {
+    if cnt == 0u64 { return 0i32 }
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let out_path_vidx: [u32] = out_vidx[base..(base + cnt)]
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    let vi0 = out_path_vidx[0u64].to_u64()
+    let first_x = vert_x[vi0]
+    let first_y = vert_y[vi0]
+    let above_first: bool = first_y > py
+    let ax = first_x
+    let ay = first_y
+    let above_a: bool = above_first
+    let inside: bool = false
+    for i in 1u64..cnt {
+        let vib = out_path_vidx[i].to_u64()
+        let bx = vert_x[vib]
+        let by = vert_y[vib]
+        let above_b: bool = by > py
+        if above_a == above_b {
+            if (ax == px && ay == py) || (bx == px && by == py) {
+                return 2i32
+            }
+            if ay == py && by == py {
+                if point_on_seg(px, py, ax, ay, bx, by) { return 2i32 }
+            }
+        } else {
+            let min_x = ax
+            let max_x = bx
+            if bx < ax {
+                min_x = bx
+                max_x = ax
+            }
+            if max_x >= px {
+                if min_x > px {
+                    inside = !inside
+                } else {
+                    let o = orient_2d(ax, ay, bx, by, px, py)
+                    if o == 0i8 { return 2i32 }
+                    if (by > ay && o == 1i8) || (by < ay && o == -1i8) {
+                        inside = !inside
+                    }
+                }
+            }
+        }
+        ax = bx
+        ay = by
+        above_a = above_b
+    }
+    let bx = first_x
+    let by = first_y
+    let above_b: bool = above_first
+    if above_a == above_b {
+        if (ax == px && ay == py) || (bx == px && by == py) {
+            return 2i32
+        }
+        if ay == py && by == py {
+            if point_on_seg(px, py, ax, ay, bx, by) { return 2i32 }
+        }
+    } else {
+        let min_x = ax
+        let max_x = bx
+        if bx < ax {
+            min_x = bx
+            max_x = ax
+        }
+        if max_x >= px {
+            if min_x > px {
+                inside = !inside
+            } else {
+                let o = orient_2d(ax, ay, bx, by, px, py)
+                if o == 0i8 { return 2i32 }
+                if (by > ay && o == 1i8) || (by < ay && o == -1i8) {
+                    inside = !inside
+                }
+            }
+        }
+    }
+    if inside { return 1i32 }
+    0i32
+}
+
+// --- Ramer-Douglas-Peucker ---
+
+@overflow(wrap)
+fn s_rdp_chain_mark(mut ctx: SimpCtx, first: u64, last: u64, n: u64, tol_sq: f64) -> i32 {
+    if last <= first + 1u64 { return 0i32 }
+    s_grow_rdp(mut ctx, n)
+    let stack_lo: [u64] = std.Vec.view_of_mut(mut ctx.stack_lo)
+    let stack_hi: [u64] = std.Vec.view_of_mut(mut ctx.stack_hi)
+    let keep: [u8] = std.Vec.view_of_mut(mut ctx.keep)
+    let pts_x: [f64] = ctx.pts_x.view_of()
+    let pts_y: [f64] = ctx.pts_y.view_of()
+    stack_lo[0] = first
+    stack_hi[0] = last
+    let pending: u64 = 1u64
+    while pending > 0u64 {
+        pending = pending - 1u64
+        let r_lo = stack_lo[pending]
+        let r_hi = stack_hi[pending]
+        if r_hi <= r_lo + 1u64 { continue }
+        let ax = pts_x[r_lo]
+        let ay = pts_y[r_lo]
+        let b_idx = if r_hi == n { 0u64 } else { r_hi }
+        let bx = pts_x[b_idx]
+        let by = pts_y[b_idx]
+        let dx = bx - ax
+        let dy = by - ay
+        let len_sq = dx * dx + dy * dy
+        let threshold: f64 = tol_sq
+        if len_sq > 1.0e-12 {
+            threshold = tol_sq * len_sq
+        }
+        let best_pos: u64 = n
+        let best_scaled: f64 = -1.0
+        if len_sq > 1.0e-12 {
+            // Equal-length subslices let the per-vertex bounds checks fold into the loop bound.
+            let r_first = r_lo + 1u64
+            let seg_x: [f64] = pts_x[r_first..r_hi]
+            let seg_y: [f64] = pts_y[r_first..r_hi]
+            for m in 0u64..(r_hi - r_first) {
+                let vx = seg_x[m]
+                let vy = seg_y[m]
+                let apx = vx - ax
+                let apy = vy - ay
+                let dot = apx * dx + apy * dy
+                let scaled: f64 = 0.0
+                if dot <= 0.0 {
+                    scaled = (apx * apx + apy * apy) * len_sq
+                } else if dot >= len_sq {
+                    let bpx = vx - bx
+                    let bpy = vy - by
+                    scaled = (bpx * bpx + bpy * bpy) * len_sq
+                } else {
+                    let cross = apx * dy - apy * dx
+                    scaled = cross * cross
+                }
+                if scaled > best_scaled {
+                    best_scaled = scaled
+                    best_pos = r_first + m
+                }
+            }
+        } else {
+            for k in (r_lo + 1u64)..r_hi {
+                let ex = pts_x[k] - ax
+                let ey = pts_y[k] - ay
+                let d = ex * ex + ey * ey
+                if d > best_scaled {
+                    best_scaled = d
+                    best_pos = k
+                }
+            }
+        }
+        if best_pos < n && best_scaled > threshold {
+            keep[best_pos] = 1u8
+            if best_pos > r_lo + 1u64 {
+                stack_lo[pending] = r_lo
+                stack_hi[pending] = best_pos
+                pending = pending + 1u64
+            }
+            if r_hi > best_pos + 1u64 {
+                stack_lo[pending] = best_pos
+                stack_hi[pending] = r_hi
+                pending = pending + 1u64
+            }
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn s_rdp_simplify_ring(mut ctx: SimpCtx, n: u64) -> i32 {
+    if n < 2u64 { return 0i32 }
+    s_grow_keep(mut ctx, n)
+    let keep: [u8] = std.Vec.view_of_mut(mut ctx.keep)
+    let all_x: [f64] = ctx.pts_x.view_of()
+    let all_y: [f64] = ctx.pts_y.view_of()
+    let pts_x: [f64] = all_x[0u64..n]
+    let pts_y: [f64] = all_y[0u64..n]
+    // For |coord| <= 2^22 the squared distance is < 2^53, so f64 matches i64 exactly.
+    let far_idx: u64 = 1u64
+    let p0x = pts_x[0]
+    let p0y = pts_y[0]
+    let far_d2f: f64 = -1.0
+    for k in 1u64..n {
+        keep[k] = 0u8
+        let dx = pts_x[k] - p0x
+        let dy = pts_y[k] - p0y
+        let d2 = dx * dx + dy * dy
+        if d2 > far_d2f {
+            far_d2f = d2
+            far_idx = k
+        }
+    }
+    keep[0] = 1u8
+    keep[far_idx] = 1u8
+    let tol_sq = ctx.tol_sq
+    s_rdp_chain_mark(mut ctx, 0u64, far_idx, n, tol_sq)
+    s_rdp_chain_mark(mut ctx, far_idx, n, n, tol_sq)
+    0i32
+}
+
+// --- Visvalingam-Whyatt ---
+
+@inline
+fn s_vw_chord_pt_degen(pts_x: [f64], pts_y: [f64], k: u64, ax: f64, ay: f64, limit_sq: f64) -> bool {
+    let apx = pts_x[k] - ax
+    let apy = pts_y[k] - ay
+    apx * apx + apy * apy > limit_sq
+}
+
+@inline
+fn s_vw_chord_pt_exceeds(pts_x: [f64], pts_y: [f64], k: u64, ax: f64, ay: f64, bx: f64, by: f64, dx: f64, dy: f64, len_sq: f64, limit_sq: f64, limit_lsq: f64) -> bool {
+    let px = pts_x[k]
+    let py = pts_y[k]
+    let apx = px - ax
+    let apy = py - ay
+    let dot = apx * dx + apy * dy
+    if dot <= 0.0 {
+        return apx * apx + apy * apy > limit_sq
+    }
+    if dot >= len_sq {
+        let bpx = px - bx
+        let bpy = py - by
+        return bpx * bpx + bpy * bpy > limit_sq
+    }
+    let cross = apx * dy - apy * dx
+    cross * cross > limit_lsq
+}
+
+@overflow(wrap)
+fn s_vw_chord_exceeds(pts_x: [f64], pts_y: [f64], p: u64, q: u64, n: u64, limit_sq: f64) -> bool {
+    if n > pts_x.len() || n > pts_y.len() || p >= n || q >= n { return false }
+    let px_s: [f64] = pts_x[0u64..n]
+    let py_s: [f64] = pts_y[0u64..n]
+    let ax = px_s[p]
+    let ay = py_s[p]
+    let bx = px_s[q]
+    let by = py_s[q]
+    let dx = bx - ax
+    let dy = by - ay
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1.0e-12 {
+        if p < q {
+            for k in (p + 1u64)..q {
+                if s_vw_chord_pt_degen(px_s, py_s, k, ax, ay, limit_sq) { return true }
+            }
+        } else {
+            for k in (p + 1u64)..n {
+                if s_vw_chord_pt_degen(px_s, py_s, k, ax, ay, limit_sq) { return true }
+            }
+            for k in 0u64..q {
+                if s_vw_chord_pt_degen(px_s, py_s, k, ax, ay, limit_sq) { return true }
+            }
+        }
+        return false
+    }
+    let limit_lsq = limit_sq * len_sq
+    if p < q {
+        for k in (p + 1u64)..q {
+            if s_vw_chord_pt_exceeds(px_s, py_s, k, ax, ay, bx, by, dx, dy, len_sq, limit_sq, limit_lsq) { return true }
+        }
+    } else {
+        for k in (p + 1u64)..n {
+            if s_vw_chord_pt_exceeds(px_s, py_s, k, ax, ay, bx, by, dx, dy, len_sq, limit_sq, limit_lsq) { return true }
+        }
+        for k in 0u64..q {
+            if s_vw_chord_pt_exceeds(px_s, py_s, k, ax, ay, bx, by, dx, dy, len_sq, limit_sq, limit_lsq) { return true }
+        }
+    }
+    false
+}
+
+@inline(always)
+fn s_vw_heap_less(a_area: f64, a_idx: i32, b_area: f64, b_idx: i32) -> bool {
+    if a_area != b_area { return a_area < b_area }
+    a_idx < b_idx
+}
+
+@inline
+fn s_vw_heap_swap(mut heap_area: [f64], mut heap_idx: [i32], mut link_pos: [i32], a: u64, b: u64) {
+    let a_area = heap_area[a]
+    let b_area = heap_area[b]
+    let a_idx = heap_idx[a]
+    let b_idx = heap_idx[b]
+    heap_area[a] = b_area
+    heap_idx[a] = b_idx
+    heap_area[b] = a_area
+    heap_idx[b] = a_idx
+    link_pos[a_idx.to_u64()] = b.to_i32()
+    link_pos[b_idx.to_u64()] = a.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn s_vw_heap_sift_up(mut heap_area: [f64], mut heap_idx: [i32], mut link_pos: [i32], start: u64) {
+    if start == 0u64 { return }
+    let pos: u64 = start
+    let sa = heap_area[pos]
+    let si = heap_idx[pos]
+    while pos != 0u64 {
+        let parent = (pos - 1u64) >> 2u64
+        let pa = heap_area[parent]
+        let pi = heap_idx[parent]
+        if !s_vw_heap_less(sa, si, pa, pi) { break }
+        heap_area[pos] = pa
+        heap_idx[pos] = pi
+        link_pos[pi.to_u64()] = pos.to_i32()
+        pos = parent
+    }
+    heap_area[pos] = sa
+    heap_idx[pos] = si
+    link_pos[si.to_u64()] = pos.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn s_vw_heap_sift_down(mut heap_area: [f64], mut heap_idx: [i32], mut link_pos: [i32], heap_len: u64, start: u64) {
+    let pos: u64 = start
+    let sa = heap_area[pos]
+    let si = heap_idx[pos]
+    while true {
+        let first = pos * 4u64 + 1u64
+        if first >= heap_len { break }
+        let best: u64 = first
+        let ba = heap_area[first]
+        let bi = heap_idx[first]
+        if first + 3u64 < heap_len {
+            let ca1 = heap_area[first + 1u64]
+            let ci1 = heap_idx[first + 1u64]
+            if s_vw_heap_less(ca1, ci1, ba, bi) {
+                best = first + 1u64
+                ba = ca1
+                bi = ci1
+            }
+            let ca2 = heap_area[first + 2u64]
+            let ci2 = heap_idx[first + 2u64]
+            if s_vw_heap_less(ca2, ci2, ba, bi) {
+                best = first + 2u64
+                ba = ca2
+                bi = ci2
+            }
+            let ca3 = heap_area[first + 3u64]
+            let ci3 = heap_idx[first + 3u64]
+            if s_vw_heap_less(ca3, ci3, ba, bi) {
+                best = first + 3u64
+                ba = ca3
+                bi = ci3
+            }
+        } else {
+            let c: u64 = first + 1u64
+            let last = first + 3u64
+            while c <= last && c < heap_len {
+                let ca = heap_area[c]
+                let ci = heap_idx[c]
+                if s_vw_heap_less(ca, ci, ba, bi) {
+                    best = c
+                    ba = ca
+                    bi = ci
+                }
+                c = c + 1u64
+            }
+        }
+        if !s_vw_heap_less(ba, bi, sa, si) { break }
+        heap_area[pos] = ba
+        heap_idx[pos] = bi
+        link_pos[bi.to_u64()] = pos.to_i32()
+        pos = best
+    }
+    heap_area[pos] = sa
+    heap_idx[pos] = si
+    link_pos[si.to_u64()] = pos.to_i32()
+}
+
+@inline(always)
+fn s_vw_heap_settle(mut heap_area: [f64], mut heap_idx: [i32], mut link_pos: [i32], heap_len: u64, start: u64) {
+    let moved: bool = false
+    if start > 0u64 {
+        let parent = (start - 1u64) >> 2u64
+        let sa = heap_area[start]
+        let si = heap_idx[start]
+        let pa = heap_area[parent]
+        let pi = heap_idx[parent]
+        if s_vw_heap_less(sa, si, pa, pi) {
+            s_vw_heap_sift_up(mut heap_area, mut heap_idx, mut link_pos, start)
+            moved = true
+        }
+    }
+    if !moved {
+        s_vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, start)
+    }
+}
+
+// Applies a new ear area to live vertex `v` (link_pos >= 0 or -3); returns the heap length.
+// (area, idx) is a total order, so the pop sequence is independent of heap layout.
+@inline(always)
+@overflow(wrap)
+fn s_vw_heap_update(mut heap_area: [f64], mut heap_idx: [i32], mut link_pos: [i32], heap_len: u64, v: u64, area: f64, area_limit: f64) -> u64 {
+    let slot = link_pos[v]
+    if slot >= 0i32 {
+        let pos = slot.to_u64()
+        heap_area[pos] = area
+        s_vw_heap_settle(mut heap_area, mut heap_idx, mut link_pos, heap_len, pos)
+        return heap_len
+    }
+    if area <= area_limit {
+        heap_area[heap_len] = area
+        heap_idx[heap_len] = v.to_i32()
+        link_pos[v] = heap_len.to_i32()
+        s_vw_heap_sift_up(mut heap_area, mut heap_idx, mut link_pos, heap_len)
+        return heap_len + 1u64
+    }
+    heap_len
+}
+
+@overflow(wrap)
+fn s_vw_simplify_ring(mut ctx: SimpCtx, n: u64) -> i32 {
+    s_grow_vw(mut ctx, n)
+    if n == 0u64 { return 0i32 }
+    let max_area_um2 = ctx.max_area_um2
+    let max_chord_sq = ctx.max_chord_sq
+    let link_prev: [i32] = std.Vec.view_of_mut(mut ctx.link_prev)
+    let link_next: [i32] = std.Vec.view_of_mut(mut ctx.link_next)
+    let link_pos: [i32] = std.Vec.view_of_mut(mut ctx.link_pos)
+    let heap_area: [f64] = std.Vec.view_of_mut(mut ctx.heap_area)
+    let heap_idx: [i32] = std.Vec.view_of_mut(mut ctx.heap_idx)
+    let pts_x_all: [f64] = ctx.pts_x.view_of()
+    let pts_y_all: [f64] = ctx.pts_y.view_of()
+    let keep: [u8] = std.Vec.view_of_mut(mut ctx.keep)
+    if pts_x_all.len() < n || pts_y_all.len() < n || link_prev.len() < n || link_next.len() < n || link_pos.len() < n || heap_area.len() < n || heap_idx.len() < n || keep.len() < n { return 0i32 }
+    let pts_x: [f64] = pts_x_all[0u64..n]
+    let pts_y: [f64] = pts_y_all[0u64..n]
+    // link_pos: >= 0 heap slot, -1 rejected by the chord test, -2 removed,
+    // -3 live but over the area limit (kept out of the heap until its ear shrinks).
+    for i in 1u64..n {
+        link_prev[i] = (i - 1u64).to_i32()
+        link_next[i] = (i + 1u64).to_i32()
+        link_pos[i] = -3i32
+    }
+    link_prev[0] = (n - 1u64).to_i32()
+    link_next[0] = 1i32
+    link_pos[0] = -3i32
+    link_next[n - 1u64] = 0i32
+    let remaining: u64 = n
+    if n > 16u64 {
+        let p: u64 = n - 1u64
+        let ax = pts_x[p]
+        let ay = pts_y[p]
+        let bx = pts_x[0]
+        let by = pts_y[0]
+        for i in 0u64..n {
+            if remaining <= 3u64 { break }
+            let q: u64 = i + 1u64
+            if q >= n { q = link_next[i].to_u64() }
+            let cx = pts_x[q]
+            let cy = pts_y[q]
+            let cross = (ax - bx) * (cy - by) - (ay - by) * (cx - bx)
+            let drop_i: bool = false
+            if cross == 0.0 {
+                let dot = (bx - ax) * (bx - cx) + (by - ay) * (by - cy)
+                if dot <= 0.0 { drop_i = true }
+            }
+            if drop_i {
+                link_next[p] = q.to_i32()
+                link_prev[q] = p.to_i32()
+                link_pos[i] = -2i32
+                remaining = remaining - 1u64
+            } else {
+                p = i
+                ax = bx
+                ay = by
+            }
+            bx = cx
+            by = cy
+        }
+    }
+    let area_limit = max_area_um2 * 2.0
+    let heap_len: u64 = 0u64
+    if remaining > 3u64 {
+        let cur: u64 = 0u64
+        while link_pos[cur] == -2i32 { cur = cur + 1u64 }
+        let first_p = link_prev[cur].to_u64()
+        let ax = pts_x[first_p]
+        let ay = pts_y[first_p]
+        let bx = pts_x[cur]
+        let by = pts_y[cur]
+        for _ in 0u64..remaining {
+            let q = link_next[cur].to_u64()
+            let cx = pts_x[q]
+            let cy = pts_y[q]
+            let area = std.f64.abs((ax - bx) * (cy - by) - (ay - by) * (cx - bx))
+            if area <= area_limit {
+                link_pos[cur] = heap_len.to_i32()
+                heap_area[heap_len] = area
+                heap_idx[heap_len] = cur.to_i32()
+                heap_len = heap_len + 1u64
+            }
+            ax = bx
+            ay = by
+            bx = cx
+            by = cy
+            cur = q
+        }
+    }
+    if heap_len == 0u64 {
+        for i in 0u64..n {
+            let kv: u8 = if link_pos[i] != -2i32 { 1u8 } else { 0u8 }
+            keep[i] = kv
+        }
+        return 0i32
+    }
+    if heap_len >= 2u64 {
+        let s = (heap_len - 2u64) >> 2u64
+        let go: bool = true
+        while go {
+            s_vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, s)
+            if s == 0u64 {
+                go = false
+            } else {
+                s = s - 1u64
+            }
+        }
+    }
+    let go: bool = true
+    while go {
+        if heap_len == 0u64 || remaining <= 3u64 {
+            go = false
+        } else if heap_area[0] > area_limit {
+            go = false
+        } else {
+            let i = heap_idx[0].to_u64()
+            let p = link_prev[i].to_u64()
+            let q = link_next[i].to_u64()
+            let rejected = s_vw_chord_exceeds(pts_x, pts_y, p, q, n, max_chord_sq)
+            if rejected {
+                link_pos[i] = -1i32
+            } else {
+                link_next[p] = q.to_i32()
+                link_prev[q] = p.to_i32()
+                link_pos[i] = -2i32
+                remaining = remaining - 1u64
+            }
+            heap_len = heap_len - 1u64
+            if heap_len > 0u64 {
+                heap_area[0] = heap_area[heap_len]
+                heap_idx[0] = heap_idx[heap_len]
+                s_vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, 0u64)
+            }
+            if !rejected {
+                let px = pts_x[p]
+                let py = pts_y[p]
+                let qx = pts_x[q]
+                let qy = pts_y[q]
+                if link_pos[p] != -1i32 {
+                    let pp = link_prev[p].to_u64()
+                    let area_p = std.f64.abs((pts_x[pp] - px) * (qy - py) - (pts_y[pp] - py) * (qx - px))
+                    heap_len = s_vw_heap_update(mut heap_area, mut heap_idx, mut link_pos, heap_len, p, area_p, area_limit)
+                }
+                if link_pos[q] != -1i32 {
+                    let qn = link_next[q].to_u64()
+                    let area_q = std.f64.abs((px - qx) * (pts_y[qn] - qy) - (py - qy) * (pts_x[qn] - qx))
+                    heap_len = s_vw_heap_update(mut heap_area, mut heap_idx, mut link_pos, heap_len, q, area_q, area_limit)
+                }
+            }
+        }
+    }
+    for i in 0u64..n {
+        let kv2: u8 = if link_pos[i] != -2i32 { 1u8 } else { 0u8 }
+        keep[i] = kv2
+    }
+    0i32
+}
+
+// --- path sorting (iterative median-of-3 Hoare quicksort, insertion sort <= 24) ---
+
+fn s_sort_paths_by_min_x(mut ctx: SimpCtx, npaths: u64) -> i32 {
+    while ctx.sort_idx.len() < npaths { ctx.sort_idx.push(0u32) }
+    for i in 0u64..npaths {
+        ctx.sort_idx[i] = i.to_u32()
+    }
+    if npaths < 2u64 { return 0i32 }
+    let order: [u32] = std.Vec.view_of_mut(mut ctx.sort_idx)
+    let keys: [i64] = ctx.orig_min_x.view_of()
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    st_lo[0] = 0u64
+    st_hi[0] = npaths - 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo: u64 = st_lo[sp]
+        let hi: u64 = st_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 24u64 {
+            let a: u64 = lo + 1u64
+            while a <= hi {
+                let key: u32 = order[a]
+                let kx: i64 = keys[key.to_u64()]
+                let j: u64 = a
+                while j > lo {
+                    let prev: u32 = order[j - 1u64]
+                    let px: i64 = keys[prev.to_u64()]
+                    if px < kx || (px == kx && prev <= key) { break }
+                    order[j] = prev
+                    j = j - 1u64
+                }
+                order[j] = key
+                a = a + 1u64
+            }
+            continue
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let a0: u32 = order[lo]
+        let a1: u32 = order[mid]
+        let a2: u32 = order[hi]
+        let x0: i64 = keys[a0.to_u64()]
+        let x1: i64 = keys[a1.to_u64()]
+        let x2: i64 = keys[a2.to_u64()]
+        if x1 < x0 || (x1 == x0 && a1 < a0) { let t: u32 = a0; a0 = a1; a1 = t; let tx: i64 = x0; x0 = x1; x1 = tx }
+        if x2 < x1 || (x2 == x1 && a2 < a1) {
+            let t: u32 = a1; a1 = a2; a2 = t; let tx: i64 = x1; x1 = x2; x2 = tx
+            if x1 < x0 || (x1 == x0 && a1 < a0) { let t2: u32 = a0; a0 = a1; a1 = t2; let tx2: i64 = x0; x0 = x1; x1 = tx2 }
+        }
+        order[lo] = a0
+        order[mid] = a1
+        order[hi] = a2
+        let piv: u32 = a1
+        let piv_x: i64 = x1
+        let i: u64 = lo
+        let j: u64 = hi
+        while true {
+            while true {
+                let vi: u32 = order[i]
+                let vx: i64 = keys[vi.to_u64()]
+                if vx < piv_x || (vx == piv_x && vi < piv) { i = i + 1u64 } else { break }
+            }
+            while true {
+                let vj: u32 = order[j]
+                let vx: i64 = keys[vj.to_u64()]
+                if vx > piv_x || (vx == piv_x && vj > piv) { j = j - 1u64 } else { break }
+            }
+            if i >= j { break }
+            let t: u32 = order[i]
+            order[i] = order[j]
+            order[j] = t
+            i = i + 1u64
+            j = j - 1u64
+        }
+        let left_len: u64 = j - lo
+        let right_len: u64 = hi - (j + 1u64)
+        if left_len > right_len {
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+        } else {
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+        }
+    }
+    0i32
+}
+
+fn s_sort_edges_by_min_x(mut ctx: SimpCtx, n_edges: u64) -> i32 {
+    for i in 0u64..n_edges {
+        ctx.edge_order[i] = i.to_u32()
+    }
+    if n_edges < 2u64 { return 0i32 }
+    let order: [u32] = std.Vec.view_of_mut(mut ctx.edge_order)
+    let keys: [i64] = ctx.edge_min_x.view_of()
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    st_lo[0] = 0u64
+    st_hi[0] = n_edges - 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo: u64 = st_lo[sp]
+        let hi: u64 = st_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 24u64 {
+            let a: u64 = lo + 1u64
+            while a <= hi {
+                let key: u32 = order[a]
+                let kx: i64 = keys[key.to_u64()]
+                let j: u64 = a
+                while j > lo {
+                    let prev: u32 = order[j - 1u64]
+                    let px: i64 = keys[prev.to_u64()]
+                    if px < kx || (px == kx && prev <= key) { break }
+                    order[j] = prev
+                    j = j - 1u64
+                }
+                order[j] = key
+                a = a + 1u64
+            }
+            continue
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let a0: u32 = order[lo]
+        let a1: u32 = order[mid]
+        let a2: u32 = order[hi]
+        let x0: i64 = keys[a0.to_u64()]
+        let x1: i64 = keys[a1.to_u64()]
+        let x2: i64 = keys[a2.to_u64()]
+        if x1 < x0 || (x1 == x0 && a1 < a0) { let t: u32 = a0; a0 = a1; a1 = t; let tx: i64 = x0; x0 = x1; x1 = tx }
+        if x2 < x1 || (x2 == x1 && a2 < a1) {
+            let t: u32 = a1; a1 = a2; a2 = t; let tx: i64 = x1; x1 = x2; x2 = tx
+            if x1 < x0 || (x1 == x0 && a1 < a0) { let t2: u32 = a0; a0 = a1; a1 = t2; let tx2: i64 = x0; x0 = x1; x1 = tx2 }
+        }
+        order[lo] = a0
+        order[mid] = a1
+        order[hi] = a2
+        let piv: u32 = a1
+        let piv_x: i64 = x1
+        let i: u64 = lo
+        let j: u64 = hi
+        while true {
+            while true {
+                let vi: u32 = order[i]
+                let vx: i64 = keys[vi.to_u64()]
+                if vx < piv_x || (vx == piv_x && vi < piv) { i = i + 1u64 } else { break }
+            }
+            while true {
+                let vj: u32 = order[j]
+                let vx: i64 = keys[vj.to_u64()]
+                if vx > piv_x || (vx == piv_x && vj > piv) { j = j - 1u64 } else { break }
+            }
+            if i >= j { break }
+            let t: u32 = order[i]
+            order[i] = order[j]
+            order[j] = t
+            i = i + 1u64
+            j = j - 1u64
+        }
+        let left_len: u64 = j - lo
+        let right_len: u64 = hi - (j + 1u64)
+        if left_len > right_len {
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+        } else {
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+        }
+    }
+    0i32
+}
+
+// Same quicksort as above on self-contained keys (all distinct, so the order is unique).
+@overflow(wrap)
+fn s_sort_packed_keys(mut keys: [i64], n: u64) {
+    if n < 2u64 { return }
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    st_lo[0] = 0u64
+    st_hi[0] = n - 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo: u64 = st_lo[sp]
+        let hi: u64 = st_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 16u64 {
+            let a: u64 = lo + 1u64
+            while a <= hi {
+                let key: i64 = keys[a]
+                let j: u64 = a
+                while j > lo {
+                    let prev: i64 = keys[j - 1u64]
+                    if prev < key { break }
+                    keys[j] = prev
+                    j = j - 1u64
+                }
+                keys[j] = key
+                a = a + 1u64
+            }
+            continue
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let x0: i64 = keys[lo]
+        let x1: i64 = keys[mid]
+        let x2: i64 = keys[hi]
+        if x1 < x0 { let t: i64 = x0; x0 = x1; x1 = t }
+        if x2 < x1 {
+            let t: i64 = x1; x1 = x2; x2 = t
+            if x1 < x0 { let t2: i64 = x0; x0 = x1; x1 = t2 }
+        }
+        keys[lo] = x0
+        keys[mid] = x1
+        keys[hi] = x2
+        let piv: i64 = x1
+        let i: u64 = lo
+        let j: u64 = hi
+        while true {
+            let vi: i64 = keys[i]
+            while vi < piv {
+                i = i + 1u64
+                vi = keys[i]
+            }
+            let vj: i64 = keys[j]
+            while vj > piv {
+                j = j - 1u64
+                vj = keys[j]
+            }
+            if i >= j { break }
+            keys[i] = vj
+            keys[j] = vi
+            i = i + 1u64
+            j = j - 1u64
+        }
+        let left_len: u64 = j - lo
+        let right_len: u64 = hi - (j + 1u64)
+        if left_len > right_len {
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+        } else {
+            if j + 1u64 < hi { st_lo[sp] = j + 1u64; st_hi[sp] = hi; sp = sp + 1u64 }
+            if j > lo { st_lo[sp] = lo; st_hi[sp] = j; sp = sp + 1u64 }
+        }
+    }
+}
+
+@overflow(wrap)
+fn s_all_loops_sweep(mut ctx: SimpCtx, p_start: u64, npaths: u64, n_edges: u64) -> bool {
+    let out_path_v_count: [u32] = ctx.out_path_v_count.view_of()
+    let path_kind: [u8] = ctx.path_kind.view_of()
+    let out_path_v_offset: [u32] = ctx.out_path_v_offset.view_of()
+    let path_v_count: [u32] = ctx.path_v_count.view_of()
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    // edge_max_x first holds (min_x + 2^30) << 32 | edge, whose order is (min_x, edge).
+    // The packed keys are used only when every biased min_x fits in 31 bits.
+    let edge_key: [i64] = std.Vec.view_of_mut(mut ctx.edge_max_x)
+    let key_bits: u64 = n_edges >> 1u64
+    let edge_ax: [i64] = std.Vec.view_of_mut(mut ctx.edge_ax)
+    let edge_ay: [i64] = std.Vec.view_of_mut(mut ctx.edge_ay)
+    let edge_bx: [i64] = std.Vec.view_of_mut(mut ctx.edge_bx)
+    let edge_by: [i64] = std.Vec.view_of_mut(mut ctx.edge_by)
+    let edge_path: [u32] = std.Vec.view_of_mut(mut ctx.edge_path)
+    let edge_local: [u32] = std.Vec.view_of_mut(mut ctx.edge_local)
+    let edge_mod: [u8] = std.Vec.view_of_mut(mut ctx.edge_mod)
+    if edge_key.len() < n_edges || edge_ax.len() < n_edges || edge_ay.len() < n_edges || edge_bx.len() < n_edges || edge_by.len() < n_edges || edge_path.len() < n_edges || edge_local.len() < n_edges || edge_mod.len() < n_edges { return false }
+    let w: u64 = 0u64
+    for i in 0u64..npaths {
+        let p_idx = p_start + i
+        let pcnt = out_path_v_count[p_idx].to_u64()
+        if path_kind[p_idx] != 1u8 || pcnt < 3u64 { continue }
+        let pbase = out_path_v_offset[p_idx].to_u64()
+        let mod_flag: u8 = if pcnt != path_v_count[p_idx].to_u64() { 1u8 } else { 0u8 }
+        let v_first = out_vidx[pbase].to_u64()
+        let ax = vert_x[v_first]
+        let ay = vert_y[v_first]
+        let first_x = ax
+        let first_y = ay
+        for k in 0u64..(pcnt - 1u64) {
+            let vn = out_vidx[pbase + k + 1u64].to_u64()
+            let bx = vert_x[vn]
+            let by = vert_y[vn]
+            let minx = if bx < ax { bx } else { ax }
+            let biased = (minx + 1_073_741_824i64).to_u64()
+            key_bits = key_bits | biased
+            edge_key[w] = ((biased << 32u64) | w).to_i64()
+            edge_ax[w] = ax
+            edge_ay[w] = ay
+            edge_bx[w] = bx
+            edge_by[w] = by
+            edge_path[w] = i.to_u32()
+            edge_local[w] = k.to_u32()
+            edge_mod[w] = mod_flag
+            w = w + 1u64
+            ax = bx
+            ay = by
+        }
+        let ck = pcnt - 1u64
+        {
+            let bx = first_x
+            let by = first_y
+            let minx = if bx < ax { bx } else { ax }
+            let biased = (minx + 1_073_741_824i64).to_u64()
+            key_bits = key_bits | biased
+            edge_key[w] = ((biased << 32u64) | w).to_i64()
+            edge_ax[w] = ax
+            edge_ay[w] = ay
+            edge_bx[w] = bx
+            edge_by[w] = by
+            edge_path[w] = i.to_u32()
+            edge_local[w] = ck.to_u32()
+            edge_mod[w] = mod_flag
+            w = w + 1u64
+            ax = bx
+            ay = by
+        }
+    }
+    let packed: bool = key_bits < 2_147_483_648u64
+    if packed {
+        s_sort_packed_keys(mut edge_key, n_edges)
+    } else {
+        let fb_min_x: [i64] = std.Vec.view_of_mut(mut ctx.edge_min_x)
+        if fb_min_x.len() < n_edges { return false }
+        for e in 0u64..n_edges {
+            let fax = edge_ax[e]
+            let fbx = edge_bx[e]
+            fb_min_x[e] = if fbx < fax { fbx } else { fax }
+        }
+        s_sort_edges_by_min_x(mut ctx, n_edges)
+    }
+    // Gather the scan keys in sorted order: edge_max_x becomes the sorted min_x and
+    // edge_min_y/edge_max_y the matching y extents, so the scan has no indirection.
+    let g_order: [u32] = std.Vec.view_of_mut(mut ctx.edge_order)
+    let g_min_x: [i64] = std.Vec.view_of_mut(mut ctx.edge_max_x)
+    let g_min_y: [i64] = std.Vec.view_of_mut(mut ctx.edge_min_y)
+    let g_max_y: [i64] = std.Vec.view_of_mut(mut ctx.edge_max_y)
+    let g_raw_x_all: [i64] = ctx.edge_min_x.view_of()
+    let g_raw_x: [i64] = g_raw_x_all[0u64..n_edges]
+    let g_ay_all: [i64] = ctx.edge_ay.view_of()
+    let g_ay: [i64] = g_ay_all[0u64..n_edges]
+    let g_by_all: [i64] = ctx.edge_by.view_of()
+    let g_by: [i64] = g_by_all[0u64..n_edges]
+    for i in 0u64..n_edges {
+        let e: u64 = 0u64
+        if packed {
+            let key = g_min_x[i].to_u64()
+            e = key & 0xffff_ffffu64
+            g_order[i] = e.to_u32()
+            g_min_x[i] = (key >> 32u64).to_i64() - 1_073_741_824i64
+        } else {
+            e = g_order[i].to_u64()
+            g_min_x[i] = g_raw_x[e]
+        }
+        let ya = g_ay[e]
+        let yb = g_by[e]
+        if yb < ya {
+            g_min_y[i] = yb
+            g_max_y[i] = ya
+        } else {
+            g_min_y[i] = ya
+            g_max_y[i] = yb
+        }
+    }
+    let order_all: [u32] = ctx.edge_order.view_of()
+    let edge_order: [u32] = order_all[0u64..n_edges]
+    let min_x_all: [i64] = ctx.edge_max_x.view_of()
+    let sorted_min_x: [i64] = min_x_all[0u64..n_edges]
+    let min_y_all: [i64] = ctx.edge_min_y.view_of()
+    let sorted_min_y: [i64] = min_y_all[0u64..n_edges]
+    let max_y_all: [i64] = ctx.edge_max_y.view_of()
+    let sorted_max_y: [i64] = max_y_all[0u64..n_edges]
+    let edge_ax_all2: [i64] = ctx.edge_ax.view_of()
+    let edge_ax: [i64] = edge_ax_all2[0u64..n_edges]
+    let edge_ay_all2: [i64] = ctx.edge_ay.view_of()
+    let edge_ay: [i64] = edge_ay_all2[0u64..n_edges]
+    let edge_bx_all2: [i64] = ctx.edge_bx.view_of()
+    let edge_bx: [i64] = edge_bx_all2[0u64..n_edges]
+    let edge_by_all2: [i64] = ctx.edge_by.view_of()
+    let edge_by: [i64] = edge_by_all2[0u64..n_edges]
+    let edge_path_all2: [u32] = ctx.edge_path.view_of()
+    let edge_path: [u32] = edge_path_all2[0u64..n_edges]
+    let edge_local_all2: [u32] = ctx.edge_local.view_of()
+    let edge_local: [u32] = edge_local_all2[0u64..n_edges]
+    let edge_mod_all2: [u8] = ctx.edge_mod.view_of()
+    let edge_mod: [u8] = edge_mod_all2[0u64..n_edges]
+    let out_path_v_count: [u32] = ctx.out_path_v_count.view_of()
+    for i in 0u64..n_edges {
+        let ei = edge_order[i].to_u64()
+        let a_min_y = sorted_min_y[i]
+        let a_max_y = sorted_max_y[i]
+        let a_ax = edge_ax[ei]
+        let a_ay = edge_ay[ei]
+        let a_bx = edge_bx[ei]
+        let a_max_x = if a_bx < a_ax { a_ax } else { a_bx }
+        let a_by = edge_by[ei]
+        let pa = edge_path[ei]
+        let la = edge_local[ei]
+        let ma = edge_mod[ei]
+        let pa_pcnt = out_path_v_count[p_start + pa.to_u64()]
+        for j in (i + 1u64)..n_edges {
+            if sorted_min_x[j] > a_max_x { break }
+            if sorted_max_y[j] < a_min_y { continue }
+            if sorted_min_y[j] > a_max_y { continue }
+            let ej = edge_order[j].to_u64()
+            let mb = edge_mod[ej]
+            if ma == 0u8 && mb == 0u8 { continue }
+            let pb = edge_path[ej]
+            if pa == pb {
+                let lb = edge_local[ej]
+                let pcnt = pa_pcnt
+                if la + 1u32 == lb || lb + 1u32 == la || (la == 0u32 && lb + 1u32 == pcnt) || (lb == 0u32 && la + 1u32 == pcnt) {
+                    continue
+                }
+            }
+            let b_ax = edge_ax[ej]
+            let b_ay = edge_ay[ej]
+            let b_bx = edge_bx[ej]
+            let b_by = edge_by[ej]
+            if s_seg_intersect(a_ax, a_ay, a_bx, a_by, b_ax, b_ay, b_bx, b_by) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn s_path_self_intersects(ctx: SimpCtx, base: u64, cnt: u64) -> bool {
+    if cnt <= 3u64 { return false }
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    for li in 0u64..(cnt - 2u64) {
+        let va = out_vidx[base + li].to_u64()
+        let vb = out_vidx[base + li + 1u64].to_u64()
+        let ax = vert_x[va]
+        let ay = vert_y[va]
+        let bx = vert_x[vb]
+        let by = vert_y[vb]
+        let stop = if li == 0u64 { cnt - 1u64 } else { cnt }
+        for ri in (li + 2u64)..stop {
+            let r_next = if ri + 1u64 >= cnt { 0u64 } else { ri + 1u64 }
+            let vc = out_vidx[base + ri].to_u64()
+            let vd = out_vidx[base + r_next].to_u64()
+            if s_seg_intersect(ax, ay, bx, by, vert_x[vc], vert_y[vc], vert_x[vd], vert_y[vd]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn s_paths_touch(ctx: SimpCtx, base_a: u64, cnt_a: u64, kind_a: u8, base_b: u64, cnt_b: u64, kind_b: u8) -> bool {
+    let ba = base_a
+    let ca = cnt_a
+    let ka = kind_a
+    let bb = base_b
+    let cb = cnt_b
+    let kb = kind_b
+    if ka != 2u8 && kb != 2u8 {
+        if ka != 1u8 || ca < 3u64 || kb != 1u8 || cb < 3u64 {
+            return true
+        }
+    }
+    if ca == 0u64 || cb == 0u64 { return false }
+    if ka == 2u8 && kb != 2u8 {
+        let tb = ba
+        ba = bb
+        bb = tb
+        let tc = ca
+        ca = cb
+        cb = tc
+        let tk = ka
+        ka = kb
+        kb = tk
+    }
+    let a_closed: bool = ka != 2u8
+    let b_closed: bool = kb != 2u8
+    let b_edges: u64 = cb
+    if !b_closed {
+        if cb < 2u64 { return false }
+        b_edges = cb - 1u64
+    }
+    let a_edges: u64 = ca
+    if !a_closed {
+        if ca < 2u64 { return false }
+        a_edges = ca - 1u64
+    }
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    for i in 0u64..b_edges {
+        let i_next = if i + 1u64 >= cb { 0u64 } else { i + 1u64 }
+        let v0 = out_vidx[bb + i].to_u64()
+        let v1 = out_vidx[bb + i_next].to_u64()
+        let ax = vert_x[v0]
+        let ay = vert_y[v0]
+        let bx = vert_x[v1]
+        let by = vert_y[v1]
+        for j in 0u64..a_edges {
+            let j_next = if j + 1u64 >= ca { 0u64 } else { j + 1u64 }
+            let v2 = out_vidx[ba + j].to_u64()
+            let v3 = out_vidx[ba + j_next].to_u64()
+            if s_seg_intersect(ax, ay, bx, by, vert_x[v2], vert_y[v2], vert_x[v3], vert_y[v3]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline(always)
+fn s_same_containment(ctx: SimpCtx, orig_outer: u64, prop_outer: u64, orig_inner: u64, prop_inner: u64) -> bool {
+    let path_v_count: [u32] = ctx.path_v_count.view_of()
+    let out_path_v_count: [u32] = ctx.out_path_v_count.view_of()
+    let path_v_offset: [u32] = ctx.path_v_offset.view_of()
+    let out_path_v_offset: [u32] = ctx.out_path_v_offset.view_of()
+    let in_path_vidx: [u32] = ctx.in_path_vidx.view_of()
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+    let orig_o_cnt = path_v_count[orig_outer].to_u64()
+    let prop_o_cnt = out_path_v_count[orig_outer].to_u64()
+    let orig_o_base = path_v_offset[orig_outer].to_u64()
+    let prop_o_base = out_path_v_offset[orig_outer].to_u64()
+    let orig_i_vi = in_path_vidx[path_v_offset[orig_inner].to_u64()].to_u64()
+    let prop_i_vi = out_vidx[out_path_v_offset[orig_inner].to_u64()].to_u64()
+    let opx = vert_x[orig_i_vi]
+    let opy = vert_y[orig_i_vi]
+    let ppx = vert_x[prop_i_vi]
+    let ppy = vert_y[prop_i_vi]
+    if orig_o_cnt == prop_o_cnt && opx == ppx && opy == ppy { return true }
+    let orig_min_x: [i64] = ctx.orig_min_x.view_of()
+    let orig_max_x: [i64] = ctx.orig_max_x.view_of()
+    let orig_min_y: [i64] = ctx.orig_min_y.view_of()
+    let orig_max_y: [i64] = ctx.orig_max_y.view_of()
+    let prop_min_x: [i64] = ctx.prop_min_x.view_of()
+    let prop_max_x: [i64] = ctx.prop_max_x.view_of()
+    let prop_min_y: [i64] = ctx.prop_min_y.view_of()
+    let prop_max_y: [i64] = ctx.prop_max_y.view_of()
+    let o_in: bool = opx >= orig_min_x[prop_outer] && opx <= orig_max_x[prop_outer] &&
+                     opy >= orig_min_y[prop_outer] && opy <= orig_max_y[prop_outer]
+    let p_in: bool = ppx >= prop_min_x[prop_outer] && ppx <= prop_max_x[prop_outer] &&
+                     ppy >= prop_min_y[prop_outer] && ppy <= prop_max_y[prop_outer]
+    if !o_in && !p_in { return true }
+    let before: i32 = 0i32
+    if o_in {
+        before = s_point_in_poly_in(ctx, orig_o_base, orig_o_cnt, opx, opy)
+    }
+    let after: i32 = 0i32
+    if p_in {
+        after = s_point_in_poly_out(ctx, prop_o_base, prop_o_cnt, ppx, ppy)
+    }
+    before == after
+}
+
+@overflow(wrap)
+fn s_layer_preserves_topology(mut ctx: SimpCtx, p_start: u64, npaths: u64) -> bool {
+    if npaths == 0u64 { return true }
+    while ctx.prop_min_x.len() < npaths { ctx.prop_min_x.push(0i64) }
+    while ctx.prop_min_y.len() < npaths { ctx.prop_min_y.push(0i64) }
+    while ctx.prop_max_x.len() < npaths { ctx.prop_max_x.push(0i64) }
+    while ctx.prop_max_y.len() < npaths { ctx.prop_max_y.push(0i64) }
+    while ctx.orig_min_x.len() < npaths { ctx.orig_min_x.push(0i64) }
+    while ctx.orig_min_y.len() < npaths { ctx.orig_min_y.push(0i64) }
+    while ctx.orig_max_x.len() < npaths { ctx.orig_max_x.push(0i64) }
+    while ctx.orig_max_y.len() < npaths { ctx.orig_max_y.push(0i64) }
+
+    let prop_min_x: [i64] = std.Vec.view_of_mut(mut ctx.prop_min_x)
+    let prop_min_y: [i64] = std.Vec.view_of_mut(mut ctx.prop_min_y)
+    let prop_max_x: [i64] = std.Vec.view_of_mut(mut ctx.prop_max_x)
+    let prop_max_y: [i64] = std.Vec.view_of_mut(mut ctx.prop_max_y)
+    let orig_min_x: [i64] = std.Vec.view_of_mut(mut ctx.orig_min_x)
+    let orig_min_y: [i64] = std.Vec.view_of_mut(mut ctx.orig_min_y)
+    let orig_max_x: [i64] = std.Vec.view_of_mut(mut ctx.orig_max_x)
+    let orig_max_y: [i64] = std.Vec.view_of_mut(mut ctx.orig_max_y)
+    let out_path_v_count: [u32] = ctx.out_path_v_count.view_of()
+    let out_path_v_offset: [u32] = ctx.out_path_v_offset.view_of()
+    let path_v_count: [u32] = ctx.path_v_count.view_of()
+    let path_v_offset: [u32] = ctx.path_v_offset.view_of()
+    let path_kind: [u8] = ctx.path_kind.view_of()
+    let in_path_vidx: [u32] = ctx.in_path_vidx.view_of()
+    let out_vidx: [u32] = ctx.out_vidx.view_of()
+    let vert_x: [i64] = ctx.vert_x.view_of()
+    let vert_y: [i64] = ctx.vert_y.view_of()
+
+    for i in 0u64..npaths {
+        let p_idx = p_start + i
+        let pcnt = out_path_v_count[p_idx].to_u64()
+        if pcnt == 0u64 {
+            prop_min_x[i] = 0i64
+            prop_min_y[i] = 0i64
+            prop_max_x[i] = 0i64
+            prop_max_y[i] = 0i64
+            orig_min_x[i] = 0i64
+            orig_min_y[i] = 0i64
+            orig_max_x[i] = 0i64
+            orig_max_y[i] = 0i64
+            continue
+        }
+        let pbase = out_path_v_offset[p_idx].to_u64()
+        let v0 = out_vidx[pbase].to_u64()
+        let minx = vert_x[v0]
+        let maxx = minx
+        let miny = vert_y[v0]
+        let maxy = miny
+        for k in 1u64..pcnt {
+            let vk = out_vidx[pbase + k].to_u64()
+            let x = vert_x[vk]
+            let y = vert_y[vk]
+            if x < minx {
+                minx = x
+            } else if x > maxx {
+                maxx = x
+            }
+            if y < miny {
+                miny = y
+            } else if y > maxy {
+                maxy = y
+            }
+        }
+        prop_min_x[i] = minx
+        prop_min_y[i] = miny
+        prop_max_x[i] = maxx
+        prop_max_y[i] = maxy
+        let ocnt = path_v_count[p_idx].to_u64()
+        if ocnt == pcnt {
+            orig_min_x[i] = minx
+            orig_min_y[i] = miny
+            orig_max_x[i] = maxx
+            orig_max_y[i] = maxy
+        } else {
+            let obase = path_v_offset[p_idx].to_u64()
+            let ov0 = in_path_vidx[obase].to_u64()
+            let ominx = vert_x[ov0]
+            let omaxx = ominx
+            let ominy = vert_y[ov0]
+            let omaxy = ominy
+            for k in 1u64..ocnt {
+                let ovk = in_path_vidx[obase + k].to_u64()
+                let ox = vert_x[ovk]
+                let oy = vert_y[ovk]
+                if ox < ominx {
+                    ominx = ox
+                } else if ox > omaxx {
+                    omaxx = ox
+                }
+                if oy < ominy {
+                    ominy = oy
+                } else if oy > omaxy {
+                    omaxy = oy
+                }
+            }
+            orig_min_x[i] = ominx
+            orig_min_y[i] = ominy
+            orig_max_x[i] = omaxx
+            orig_max_y[i] = omaxy
+        }
+    }
+
+    let all_loops: bool = true
+    let total_edges: u64 = 0u64
+    for i in 0u64..npaths {
+        let p_idx = p_start + i
+        let pcnt = out_path_v_count[p_idx].to_u64()
+        if path_kind[p_idx] != 1u8 || pcnt < 3u64 {
+            all_loops = false
+        } else {
+            total_edges = total_edges + pcnt
+        }
+    }
+
+    let edges_checked: bool = false
+    if total_edges >= 32u64 &&
+       total_edges <= ctx.edge_order.len() &&
+       total_edges <= ctx.edge_min_x.len() &&
+       total_edges <= ctx.edge_max_x.len() &&
+       total_edges <= ctx.edge_min_y.len() &&
+       total_edges <= ctx.edge_max_y.len() &&
+       total_edges <= ctx.edge_ax.len() &&
+       total_edges <= ctx.edge_ay.len() &&
+       total_edges <= ctx.edge_bx.len() &&
+       total_edges <= ctx.edge_by.len() &&
+       total_edges <= ctx.edge_path.len() &&
+       total_edges <= ctx.edge_local.len() &&
+       total_edges <= ctx.edge_mod.len() {
+        if !s_all_loops_sweep(mut ctx, p_start, npaths, total_edges) {
+            return false
+        }
+        edges_checked = true
+    }
+
+    if !edges_checked {
+        for i in 0u64..npaths {
+            let p_idx = p_start + i
+            if out_path_v_count[p_idx] == path_v_count[p_idx] { continue }
+            if s_path_self_intersects(ctx, out_path_v_offset[p_idx].to_u64(), out_path_v_count[p_idx].to_u64()) {
+                return false
+            }
+        }
+    }
+
+    if npaths < 2u64 { return true }
+
+    s_sort_paths_by_min_x(mut ctx, npaths)
+    let sort_idx: [u32] = ctx.sort_idx.view_of()
+    let orig_min_x: [i64] = ctx.orig_min_x.view_of()
+    let orig_min_y: [i64] = ctx.orig_min_y.view_of()
+    let orig_max_x: [i64] = ctx.orig_max_x.view_of()
+    let orig_max_y: [i64] = ctx.orig_max_y.view_of()
+    let prop_min_x: [i64] = ctx.prop_min_x.view_of()
+    let prop_min_y: [i64] = ctx.prop_min_y.view_of()
+    let prop_max_x: [i64] = ctx.prop_max_x.view_of()
+    let prop_max_y: [i64] = ctx.prop_max_y.view_of()
+    let out_path_v_count: [u32] = ctx.out_path_v_count.view_of()
+    let path_v_count: [u32] = ctx.path_v_count.view_of()
+    let out_path_v_offset: [u32] = ctx.out_path_v_offset.view_of()
+    let path_kind: [u8] = ctx.path_kind.view_of()
+    for i in 0u64..npaths {
+        let a = sort_idx[i].to_u64()
+        let pa = p_start + a
+        let acnt = out_path_v_count[pa].to_u64()
+        if acnt == 0u64 { continue }
+        let a_max_x = orig_max_x[a]
+        let a_min_y = orig_min_y[a]
+        let a_max_y = orig_max_y[a]
+        for j in (i + 1u64)..npaths {
+            let b = sort_idx[j].to_u64()
+            if orig_min_x[b] > a_max_x { break }
+            if orig_max_y[b] < a_min_y || orig_min_y[b] > a_max_y { continue }
+            let pb = p_start + b
+            let bcnt = out_path_v_count[pb].to_u64()
+            if bcnt == 0u64 { continue }
+            if acnt == path_v_count[pa].to_u64() && bcnt == path_v_count[pb].to_u64() {
+                continue
+            }
+            let ka = path_kind[pa]
+            let kb = path_kind[pb]
+            let both_loops: bool = ka == 1u8 && acnt >= 3u64 && kb == 1u8 && bcnt >= 3u64
+            if !edges_checked || !both_loops {
+                if ka != 2u8 && kb != 2u8 && !both_loops {
+                    return false
+                }
+                if s_bounds_overlap(
+                    prop_min_x[a], prop_min_y[a], prop_max_x[a], prop_max_y[a],
+                    prop_min_x[b], prop_min_y[b], prop_max_x[b], prop_max_y[b]
+                ) {
+                    if s_paths_touch(ctx, out_path_v_offset[pa].to_u64(), acnt, ka, out_path_v_offset[pb].to_u64(), bcnt, kb) {
+                        return false
+                    }
+                }
+            }
+            if !both_loops {
+                continue
+            }
+            if !s_same_containment(ctx, pa, a, pb, b) { return false }
+            if !s_same_containment(ctx, pb, b, pa, a) { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn s_emit_layer_paths(mut ctx: SimpCtx, layer_idx: u64, vidx_write: u64, sidx_write: u64, simplify: bool) -> u64 {
+    let p_start = ctx.layer_path_offset[layer_idx].to_u64()
+    let p_count = ctx.layer_path_count[layer_idx].to_u64()
+    let cur_vidx: u64 = vidx_write
+    let cur_sidx: u64 = sidx_write
+    let changed_count: u64 = 0u64
+    for i in 0u64..p_count {
+        let p_idx = p_start + i
+        let v_start = ctx.path_v_offset[p_idx].to_u64()
+        let v_cnt = ctx.path_v_count[p_idx].to_u64()
+        let s_start = ctx.path_s_offset[p_idx].to_u64()
+        let s_cnt = ctx.path_s_count[p_idx].to_u64()
+        let kind = ctx.path_kind[p_idx]
+        let orig_lo = ctx.in_path_area_lo[p_idx]
+        let orig_hi = ctx.in_path_area_hi[p_idx]
+        let out_lo = orig_lo
+        let out_hi = orig_hi
+        let out_wind = ctx.in_path_winding[p_idx]
+        let used_simp: bool = false
+        let kept_total: u64 = 0u64
+        s_grow_emit(mut ctx, v_cnt, s_cnt, cur_vidx + v_cnt, cur_sidx + s_cnt)
+
+        if simplify && kind == 1u8 && v_cnt > 4u64 {
+            // OR of magnitudes: an upper bound on the max |coord|. It only selects between
+            // the i64 and i128 area accumulators, which are both exact.
+            let max_coord: i64 = 0i64
+            let v_end = v_start + v_cnt
+            let load_x: [f64] = std.Vec.view_of_mut(mut ctx.pts_x)
+            let load_y: [f64] = std.Vec.view_of_mut(mut ctx.pts_y)
+            let load_all: [u32] = ctx.in_path_vidx.view_of()
+            let load_vidx: [u32] = load_all[v_start..v_end]
+            let load_vx: [i64] = ctx.vert_x.view_of()
+            let load_vy: [i64] = ctx.vert_y.view_of()
+            for k in 0u64..v_cnt {
+                let vi = load_vidx[k].to_u64()
+                let x = load_vx[vi]
+                let y = load_vy[vi]
+                load_x[k] = x.to_f64()
+                load_y[k] = y.to_f64()
+                let ax = if x < 0i64 { 0i64 - x } else { x }
+                let ay = if y < 0i64 { 0i64 - y } else { y }
+                max_coord = max_coord | ax | ay
+            }
+            if ctx.algorithm == 0i32 {
+                s_rdp_simplify_ring(mut ctx, v_cnt)
+            } else {
+                s_vw_simplify_ring(mut ctx, v_cnt)
+            }
+            let emit_vidx: [u32] = std.Vec.view_of_mut(mut ctx.out_vidx)
+            let keep_v: [u8] = ctx.keep.view_of()
+            let ring_all: [u32] = ctx.in_path_vidx.view_of()
+            let ring_vidx: [u32] = ring_all[v_start..v_end]
+            let vert_degree: [u32] = ctx.vert_degree.view_of()
+            let vert_x: [i64] = ctx.vert_x.view_of()
+            let vert_y: [i64] = ctx.vert_y.view_of()
+            let kept_count: u64 = 0u64
+            let junction_removed: bool = false
+            let area_lo: u64 = 0u64
+            let area_hi: i64 = 0i64
+            if max_coord <= 2_097_152i64 && v_cnt <= 524_288u64 {
+                let area64: i64 = 0i64
+                let fx: i64 = 0i64
+                let fy: i64 = 0i64
+                let px: i64 = 0i64
+                let py: i64 = 0i64
+                for k in 0u64..v_cnt {
+                    let v = ring_vidx[k]
+                    let vi = v.to_u64()
+                    if keep_v[k] == 0u8 {
+                        if vert_degree[vi] > 2u32 { junction_removed = true }
+                        continue
+                    }
+                    let x = vert_x[vi]
+                    let y = vert_y[vi]
+                    if kept_count == 0u64 {
+                        fx = x
+                        fy = y
+                    }
+                    emit_vidx[cur_vidx + kept_count] = v
+                    area64 = area64 + (px * y - x * py)
+                    px = x
+                    py = y
+                    kept_count = kept_count + 1u64
+                }
+                area64 = area64 + (px * fy - fx * py)
+                area_lo = area64.to_u64()
+                if area64 < 0i64 { area_hi = -1i64 }
+            } else {
+                let acc: I128 = I128 { lo: 0u64, hi: 0i64 }
+                let fx: i64 = 0i64
+                let fy: i64 = 0i64
+                let px: i64 = 0i64
+                let py: i64 = 0i64
+                for k in 0u64..v_cnt {
+                    let v = ring_vidx[k]
+                    let vi = v.to_u64()
+                    if keep_v[k] == 0u8 {
+                        if vert_degree[vi] > 2u32 { junction_removed = true }
+                        continue
+                    }
+                    let x = vert_x[vi]
+                    let y = vert_y[vi]
+                    if kept_count == 0u64 {
+                        fx = x
+                        fy = y
+                    }
+                    emit_vidx[cur_vidx + kept_count] = v
+                    let t1 = i128_mul_i64(px, y)
+                    let t2 = i128_mul_i64(x, py)
+                    acc = i128_add(acc, i128_sub(t1, t2))
+                    px = x
+                    py = y
+                    kept_count = kept_count + 1u64
+                }
+                let c1 = i128_mul_i64(px, fy)
+                let c2 = i128_mul_i64(fx, py)
+                acc = i128_add(acc, i128_sub(c1, c2))
+                area_lo = acc.lo
+                area_hi = acc.hi
+            }
+            let orig_pos: bool = orig_hi > 0i64 || (orig_hi == 0i64 && orig_lo > 0u64)
+            let orig_neg: bool = orig_hi < 0i64
+            let kept_pos: bool = area_hi > 0i64 || (area_hi == 0i64 && area_lo > 0u64)
+            let kept_neg: bool = area_hi < 0i64
+            let same_sign: bool = (orig_pos && kept_pos) || (orig_neg && kept_neg)
+            if kept_count >= 3u64 && kept_count < v_cnt && s_cnt <= v_cnt && same_sign && !junction_removed {
+                out_lo = area_lo
+                out_hi = area_hi
+                if kept_pos {
+                    out_wind = 1i8
+                } else {
+                    out_wind = -1i8
+                }
+                used_simp = true
+                kept_total = kept_count
+                changed_count = changed_count + 1u64
+            }
+        }
+
+        let new_v_off = cur_vidx
+        let new_s_off = cur_sidx
+        if used_simp {
+            // Kept vertices were already compacted into out_vidx by the area pass.
+            cur_vidx = cur_vidx + kept_total
+            let out_sidx: [u32] = std.Vec.view_of_mut(mut ctx.out_sidx)
+            let keep: [u8] = ctx.keep.view_of()
+            let in_path_sidx: [u32] = ctx.in_path_sidx.view_of()
+            for k in 0u64..s_cnt {
+                if keep[k] == 0u8 { continue }
+                out_sidx[cur_sidx] = in_path_sidx[s_start + k]
+                cur_sidx = cur_sidx + 1u64
+            }
+        } else {
+            let out_vidx: [u32] = std.Vec.view_of_mut(mut ctx.out_vidx)
+            let in_path_vidx: [u32] = ctx.in_path_vidx.view_of()
+            for k in 0u64..v_cnt {
+                out_vidx[cur_vidx] = in_path_vidx[v_start + k]
+                cur_vidx = cur_vidx + 1u64
+            }
+            let out_sidx: [u32] = std.Vec.view_of_mut(mut ctx.out_sidx)
+            let in_path_sidx: [u32] = ctx.in_path_sidx.view_of()
+            for k in 0u64..s_cnt {
+                out_sidx[cur_sidx] = in_path_sidx[s_start + k]
+                cur_sidx = cur_sidx + 1u64
+            }
+        }
+
+        ctx.out_path_v_offset[p_idx] = new_v_off.to_u32()
+        ctx.out_path_v_count[p_idx] = (cur_vidx - new_v_off).to_u32()
+        ctx.out_path_s_offset[p_idx] = new_s_off.to_u32()
+        ctx.out_path_s_count[p_idx] = (cur_sidx - new_s_off).to_u32()
+        ctx.out_path_area_lo[p_idx] = out_lo
+        ctx.out_path_area_hi[p_idx] = out_hi
+        ctx.out_path_winding[p_idx] = out_wind
+    }
+    ctx.out_layer_vidx_count[layer_idx] = (cur_vidx - vidx_write).to_u32()
+    ctx.out_layer_sidx_count[layer_idx] = (cur_sidx - sidx_write).to_u32()
+    changed_count
+}
+
+@overflow(wrap)
+pub fn m2_simplify_all(mut ctx: SimpCtx) -> i32 {
+    if ctx.algorithm != 0i32 && ctx.algorithm != 1i32 { return -1i32 }
+    if ctx.tol_sq < 0.0 || s_is_nan_f64(ctx.tol_sq) || s_is_inf_f64(ctx.tol_sq) { return -2i32 }
+    if ctx.max_area_um2 < 0.0 || s_is_nan_f64(ctx.max_area_um2) || s_is_inf_f64(ctx.max_area_um2) { return -2i32 }
+    if ctx.max_chord_sq < 0.0 || s_is_nan_f64(ctx.max_chord_sq) || s_is_inf_f64(ctx.max_chord_sq) { return -2i32 }
+
+    let n_layers = ctx.layer_path_offset.len()
+    let n_verts = ctx.vert_x.len()
+    let n_paths = ctx.path_kind.len()
+    if ctx.layer_path_count.len() != n_layers || ctx.vert_y.len() != n_verts || ctx.vert_degree.len() != n_verts {
+        return -3i32
+    }
+    if ctx.v_seen.len() < n_verts || ctx.v_remap.len() < n_verts { return -4i32 }
+    if ctx.out_path_v_offset.len() < n_paths ||
+       ctx.out_path_v_count.len() < n_paths ||
+       ctx.out_path_s_offset.len() < n_paths ||
+       ctx.out_path_s_count.len() < n_paths ||
+       ctx.out_path_area_lo.len() < n_paths ||
+       ctx.out_path_area_hi.len() < n_paths ||
+       ctx.out_path_winding.len() < n_paths ||
+       ctx.out_layer_v_start.len() < n_layers ||
+       ctx.out_layer_v_count.len() < n_layers ||
+       ctx.out_layer_vidx_start.len() < n_layers ||
+       ctx.out_layer_vidx_count.len() < n_layers ||
+       ctx.out_layer_sidx_start.len() < n_layers ||
+       ctx.out_layer_sidx_count.len() < n_layers ||
+       ctx.out_layer_rolled_back.len() < n_layers {
+        return -5i32
+    }
+
+    ctx.out_total_verts = 0u64
+    ctx.out_total_vidx = 0u64
+    ctx.out_total_sidx = 0u64
+    ctx.out_simplified_paths = 0u64
+    ctx.out_rolled_back_layers = 0u64
+    let seen0: [u32] = std.Vec.view_of_mut(mut ctx.v_seen)
+    for i in 0u64..n_verts {
+        seen0[i] = 0u32
+    }
+
+    let v_write: u64 = 0u64
+    let vidx_write: u64 = 0u64
+    let sidx_write: u64 = 0u64
+    let total_simp: u64 = 0u64
+    let total_rb: u64 = 0u64
+
+    for layer_idx in 0u64..n_layers {
+        ctx.out_layer_rolled_back[layer_idx] = 0u8
+        let p_start = ctx.layer_path_offset[layer_idx].to_u64()
+        let p_count = ctx.layer_path_count[layer_idx].to_u64()
+        let changed = s_emit_layer_paths(mut ctx, layer_idx, vidx_write, sidx_write, true)
+        if changed > 0u64 {
+            if s_layer_preserves_topology(mut ctx, p_start, p_count) {
+                total_simp = total_simp + changed
+            } else {
+                total_rb = total_rb + 1u64
+                ctx.out_layer_rolled_back[layer_idx] = 1u8
+                s_emit_layer_paths(mut ctx, layer_idx, vidx_write, sidx_write, false)
+            }
+        }
+
+        let l_vidx_cnt = ctx.out_layer_vidx_count[layer_idx].to_u64()
+        let l_sidx_cnt = ctx.out_layer_sidx_count[layer_idx].to_u64()
+        let stamp = (layer_idx + 1u64).to_u32()
+        let l_vcnt: u64 = 0u64
+        while ctx.out_layer_verts.len() < v_write + l_vidx_cnt { ctx.out_layer_verts.push(0u32) }
+        let r_vidx: [u32] = std.Vec.view_of_mut(mut ctx.out_vidx)
+        let r_seen: [u32] = std.Vec.view_of_mut(mut ctx.v_seen)
+        let r_remap: [u32] = std.Vec.view_of_mut(mut ctx.v_remap)
+        let r_verts: [u32] = std.Vec.view_of_mut(mut ctx.out_layer_verts)
+        // v_remap holds the already-rebased index; it is only read under this layer's stamp.
+        for pos in vidx_write..(vidx_write + l_vidx_cnt) {
+            let old_v = r_vidx[pos]
+            let old_vi = old_v.to_u64()
+            if r_seen[old_vi] != stamp {
+                r_seen[old_vi] = stamp
+                let w = v_write + l_vcnt
+                let new_v = w.to_u32()
+                r_remap[old_vi] = new_v
+                r_verts[w] = old_v
+                l_vcnt = l_vcnt + 1u64
+                r_vidx[pos] = new_v
+            } else {
+                r_vidx[pos] = r_remap[old_vi]
+            }
+        }
+
+        ctx.out_layer_v_start[layer_idx] = v_write.to_u32()
+        ctx.out_layer_v_count[layer_idx] = l_vcnt.to_u32()
+        ctx.out_layer_vidx_start[layer_idx] = vidx_write.to_u32()
+        ctx.out_layer_sidx_start[layer_idx] = sidx_write.to_u32()
+        v_write = v_write + l_vcnt
+        vidx_write = vidx_write + l_vidx_cnt
+        sidx_write = sidx_write + l_sidx_cnt
+    }
+
+    ctx.out_total_verts = v_write
+    ctx.out_total_vidx = vidx_write
+    ctx.out_total_sidx = sidx_write
+    ctx.out_simplified_paths = total_simp
+    ctx.out_rolled_back_layers = total_rb
+    0i32
+}

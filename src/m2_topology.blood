@@ -1,0 +1,865 @@
+namespace blood_slice
+
+// M2 topology reconstruction: port of hw_printer_m2_topo (units/m2_topology*.an)
+// plus odin_ref hash_topology. Bit-exact with the v0 reference.
+
+@derive(Copy)
+pub struct TopoLayer {
+    pub vertex_offset: u64,
+    pub vertex_count: u32,
+    pub path_offset: u64,
+    pub path_count: u32,
+}
+
+@derive(Copy)
+pub struct TopoVertex {
+    pub id: u64,
+    pub x: i64,
+    pub y: i64,
+    pub layer_index: u32,
+    pub degree: u32,
+}
+
+@derive(Copy)
+pub struct TopoPath {
+    pub area_lo: u64,
+    pub area_hi: i64,
+    pub id: u64,
+    pub vertex_offset: u64,
+    pub segment_offset: u64,
+    pub layer_index: u32,
+    pub vertex_count: u32,
+    pub segment_count: u32,
+    pub kind: u8,
+    pub winding: i8,
+}
+
+pub struct TopoResult {
+    pub layers: Vec<TopoLayer>,
+    pub vertices: Vec<TopoVertex>,
+    pub paths: Vec<TopoPath>,
+    pub path_verts: Vec<u32>,
+    pub path_segs: Vec<u32>,
+    pub open_chain_count: u64,
+    pub degen_loop_count: u64,
+    pub non_manifold_count: u64,
+}
+
+pub fn TopoResult.new() -> TopoResult {
+    TopoResult {
+        layers: Vec.new<TopoLayer>(),
+        vertices: Vec.new<TopoVertex>(),
+        paths: Vec.new<TopoPath>(),
+        path_verts: Vec.new<u32>(),
+        path_segs: Vec.new<u32>(),
+        open_chain_count: 0u64,
+        degen_loop_count: 0u64,
+        non_manifold_count: 0u64,
+    }
+}
+
+// === Scratch types (layer-local only) ===
+
+@derive(Copy)
+struct Occ {
+    x: i64,
+    y: i64,
+    segment_id: u64,
+    segment_index: u32,
+    endpoint: u8,
+}
+
+@derive(Copy)
+struct LocalVert {
+    occ_offset: u32,
+    occ_count: u32,
+    walk_next: u32,
+    walk_segment: u32,
+}
+
+// === Helpers ===
+
+@inline
+fn topo_i128_sign(a: I128) -> i8 {
+    if a.hi < 0i64 { return -1i8 }
+    if a.hi > 0i64 || a.lo != 0u64 { return 1i8 }
+    0i8
+}
+
+// (ax * by) - (ay * bx), exact for the small-coordinate escape hatch.
+@overflow(wrap)
+fn topo_cross_term(ax: i64, ay: i64, bx: i64, by: i64) -> I128 {
+    let lim: i64 = 1_000_000_000i64
+    if ax >= -lim && ax <= lim && ay >= -lim && ay <= lim &&
+       bx >= -lim && bx <= lim && by >= -lim && by <= lim {
+        let v: i64 = (ax * by) - (ay * bx)
+        let hi: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+        return I128 { lo: v.to_u64(), hi }
+    }
+    let p1: I128 = i128_mul_i64(ax, by)
+    let p2: I128 = i128_mul_i64(ay, bx)
+    i128_sub(p1, p2)
+}
+
+// `1099511628211^5 mod 2^64`: folds the 5 zero high bytes of a `local_id < 2^24`
+// (each contributing a `(h ^ 0) * p` step) into a single multiply.
+const M2_FNV_P5: u64 = 0x0caee32a7d4f6a63u64
+
+@inline
+@overflow(wrap)
+fn topo_stable_id_child(parent: u64, kind: u8, local_id: u64) -> u64 {
+    let h = fnv_u32_le(FNV_OFFSET, 1u32)
+    h = fnv_u64_le(h, parent)
+    h = fnv_u8(h, kind)
+    if local_id < 16_777_216u64 {
+        // Byte-identical to `fnv_u64_le(h, local_id)` with bytes 3..8 all zero.
+        let p: u64 = 1099511628211u64
+        h = (h ^ (local_id & 0xffu64)) * p
+        h = (h ^ ((local_id >> 8u64) & 0xffu64)) * p
+        h = (h ^ ((local_id >> 16u64) & 0xffu64)) * p
+        h = h * M2_FNV_P5
+        if h == 0u64 { return 1u64 }
+        return h
+    }
+    h = fnv_u64_le(h, local_id)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@inline
+fn occ_less(a: Occ, b: Occ) -> bool {
+    if a.x != b.x { return a.x < b.x }
+    if a.y != b.y { return a.y < b.y }
+    if a.segment_id != b.segment_id { return a.segment_id < b.segment_id }
+    a.endpoint < b.endpoint
+}
+
+// === Packed 40-bit `(x, y | k)` 1024-bucket MSB radix scatter ===
+// Sorts `occs[lo..hi]` by `(x, y, segment_id, endpoint)` exactly like `occ_less`
+// but with zero random gathers into `occs` on the hot path: the scatter streams
+// `keys` sequentially and every bucket is ordered from `key >> 24` alone, so
+// `occ_less` is only consulted for keys sharing the same packed `(x, y)`.
+// Returns `1i32` when the range does not fit the 40-bit packing window (the caller
+// then falls back to the quicksort), `0i32` on success, negative on stack overflow.
+@inline
+fn occ_key_less(a: u64, b: u64, orig: Vec<Occ>) -> bool {
+    let ka = a >> 24u64
+    let kb = b >> 24u64
+    if ka != kb { return ka < kb }
+    occ_less(orig[a & 0x00ff_ffffu64], orig[b & 0x00ff_ffffu64])
+}
+
+// Iterative key quicksort (median-of-three + insertion tails) for one radix bucket.
+@inline(never)
+@overflow(wrap)
+fn occ_qsort_bucket(mut keys: Vec<u64>, orig: Vec<Occ>, lo_in: u64, hi_in: u64) -> i32 {
+    let st_lo: [u64; 32] = [0u64; 32]
+    let st_hi: [u64; 32] = [0u64; 32]
+    let sp: u64 = 1u64
+    st_lo[0] = lo_in
+    st_hi[0] = hi_in
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        while (hi - lo) > 16u64 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1u64
+            if occ_key_less(keys[mid], keys[lo], orig) {
+                let t = keys[mid]
+                keys[mid] = keys[lo]
+                keys[lo] = t
+            }
+            if occ_key_less(keys[last], keys[lo], orig) {
+                let t = keys[last]
+                keys[last] = keys[lo]
+                keys[lo] = t
+            }
+            if occ_key_less(keys[last], keys[mid], orig) {
+                let t = keys[last]
+                keys[last] = keys[mid]
+                keys[mid] = t
+            }
+            let piv = keys[mid]
+            let i = lo
+            let j = last
+            let done_empty = false
+            while true {
+                while occ_key_less(keys[i], piv, orig) {
+                    i = i + 1u64
+                }
+                while occ_key_less(piv, keys[j], orig) {
+                    if j == 0u64 { break }
+                    j = j - 1u64
+                }
+                if i <= j {
+                    let t = keys[i]
+                    keys[i] = keys[j]
+                    keys[j] = t
+                    i = i + 1u64
+                    if j == 0u64 { done_empty = true; break }
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            if done_empty { lo = i; continue }
+            let l_lo = lo
+            let l_hi = j + 1u64
+            let r_lo = i
+            let r_hi = hi
+            let lsz = if l_hi > l_lo { l_hi - l_lo } else { 0u64 }
+            let rsz = if r_hi > r_lo { r_hi - r_lo } else { 0u64 }
+            if lsz < rsz {
+                if rsz > 1u64 {
+                    if sp >= 32u64 { return -30i32 }
+                    st_lo[sp] = r_lo
+                    st_hi[sp] = r_hi
+                    sp = sp + 1u64
+                }
+                lo = l_lo
+                hi = l_hi
+            } else {
+                if lsz > 1u64 {
+                    if sp >= 32u64 { return -30i32 }
+                    st_lo[sp] = l_lo
+                    st_hi[sp] = l_hi
+                    sp = sp + 1u64
+                }
+                lo = r_lo
+                hi = r_hi
+            }
+        }
+        if hi > lo + 1u64 {
+            let a = lo + 1u64
+            while a < hi {
+                let kv = keys[a]
+                let kk = kv >> 24u64
+                let b = a
+                while b > lo {
+                    let pv = keys[b - 1u64]
+                    let pk = pv >> 24u64
+                    let gt = if pk != kk {
+                        pk > kk
+                    } else {
+                        occ_less(orig[kv & 0x00ff_ffffu64], orig[pv & 0x00ff_ffffu64])
+                    }
+                    if !gt { break }
+                    keys[b] = pv
+                    b = b - 1u64
+                }
+                keys[b] = kv
+                a = a + 1u64
+            }
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn occ_sort_packed(mut occs: Vec<Occ>, lo: u64, hi: u64) -> i32 {
+    if lo >= hi { return 1i32 }
+    let n = hi - lo
+    if n < 64u64 || n > 16_777_215u64 { return 1i32 }
+    if hi > occs.len() { return 1i32 }
+
+    let head = occs[lo]
+    let min_x = head.x
+    let max_x = head.x
+    let min_y = head.y
+    let max_y = head.y
+    for k in (lo + 1u64)..hi {
+        let oc = occs[k]
+        if oc.x < min_x { min_x = oc.x } else if oc.x > max_x { max_x = oc.x }
+        if oc.y < min_y { min_y = oc.y } else if oc.y > max_y { max_y = oc.y }
+    }
+    let x_span = (max_x - min_x).to_u64()
+    let y_span = (max_y - min_y).to_u64()
+    if x_span > 1_048_575u64 || y_span > 1_048_575u64 { return 1i32 }
+
+    let orig = Vec.with_capacity<Occ>(n)
+    let keys = Vec.with_capacity<u64>(n)
+    let tmp = Vec.with_capacity<u64>(n)
+    for k in 0u64..n {
+        let oc = occs[lo + k]
+        orig.push(oc)
+        let xk = (oc.x - min_x).to_u64()
+        let yk = (oc.y - min_y).to_u64()
+        keys.push((xk << 44u64) | (yk << 24u64) | k)
+        tmp.push(0u64)
+    }
+
+    // Bit length of the 40-bit `(x, y)` span picks the bucket shift in 1 instruction.
+    let span40 = (x_span << 20u64) | y_span
+    let sig: u64 = if span40 == 0u64 { 0u64 } else { 64u64 - std.u64.leading_zeros(span40) }
+    let sh = if sig > 10u64 { sig - 10u64 } else { 0u64 }
+    let shift = 24u64 + sh
+
+    let bcnt: [u32; 1024] = [0u32; 1024]
+    for k in 0u64..n {
+        let b = (keys[k] >> shift) & 1023u64
+        bcnt[b] = bcnt[b] + 1u32
+    }
+    let bpos: [u32; 1024] = [0u32; 1024]
+    let acc: u32 = 0u32
+    for b in 0u64..1024u64 {
+        bpos[b] = acc
+        acc = acc + bcnt[b]
+    }
+    for k in 0u64..n {
+        let key = keys[k]
+        let b = (key >> shift) & 1023u64
+        let p = bpos[b].to_u64()
+        tmp[p] = key
+        bpos[b] = bpos[b] + 1u32
+    }
+
+    // Sort every bucket in place inside `tmp`.
+    let lo_b: u64 = 0u64
+    for b in 0u64..1024u64 {
+        let m = bcnt[b].to_u64()
+        let hi_b = lo_b + m
+        if m > 1u64 {
+            if m <= 16u64 {
+                let a = lo_b + 1u64
+                while a < hi_b {
+                    let kv = tmp[a]
+                    let kk = kv >> 24u64
+                    let j = a
+                    while j > lo_b {
+                        let pv = tmp[j - 1u64]
+                        let pk = pv >> 24u64
+                        let gt = if pk != kk {
+                            pk > kk
+                        } else {
+                            occ_less(orig[kv & 0x00ff_ffffu64], orig[pv & 0x00ff_ffffu64])
+                        }
+                        if !gt { break }
+                        tmp[j] = pv
+                        j = j - 1u64
+                    }
+                    tmp[j] = kv
+                    a = a + 1u64
+                }
+            } else {
+                let qr: i32 = occ_qsort_bucket(mut tmp, orig, lo_b, hi_b)
+                if qr != 0i32 { return qr }
+            }
+        }
+        lo_b = hi_b
+    }
+
+    for r in 0u64..n {
+        occs[lo + r] = orig[tmp[r] & 0x00ff_ffffu64]
+    }
+    0i32
+}
+
+// Iterative quicksort (3-way median-of-three) with insertion-sort tails.
+fn occ_sort(mut occs: Vec<Occ>, lo_in: u64, hi_in: u64) -> i32 {
+    if hi_in > lo_in && (hi_in - lo_in) >= 64u64 {
+        let fast: i32 = occ_sort_packed(mut occs, lo_in, hi_in)
+        if fast == 0i32 { return 0i32 }
+        if fast != 1i32 { return fast }
+    }
+    let st_lo: [u64; 32] = [0u64; 32]
+    let st_hi: [u64; 32] = [0u64; 32]
+    let sp: u64 = 1u64
+    st_lo[0] = lo_in
+    st_hi[0] = hi_in
+
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        while (hi - lo) > 24u64 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1u64
+            if occ_less(occs[mid], occs[lo]) {
+                let t = occs[mid]
+                occs[mid] = occs[lo]
+                occs[lo] = t
+            }
+            if occ_less(occs[last], occs[lo]) {
+                let t = occs[last]
+                occs[last] = occs[lo]
+                occs[lo] = t
+            }
+            if occ_less(occs[last], occs[mid]) {
+                let t = occs[last]
+                occs[last] = occs[mid]
+                occs[mid] = t
+            }
+            let pivot = occs[mid]
+            let i = lo
+            let j = last
+            while true {
+                while occ_less(occs[i], pivot) {
+                    i = i + 1u64
+                }
+                while occ_less(pivot, occs[j]) {
+                    if j == 0u64 { break }
+                    j = j - 1u64
+                }
+                if i <= j {
+                    let t = occs[i]
+                    occs[i] = occs[j]
+                    occs[j] = t
+                    i = i + 1u64
+                    if j == 0u64 {
+                        hi = lo
+                        break
+                    }
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            let l_lo = lo
+            let l_hi = j + 1u64
+            let r_lo = i
+            let r_hi = hi
+            if hi == lo {
+                if r_hi > r_lo {
+                    lo = r_lo
+                    hi = r_hi
+                    continue
+                }
+                break
+            }
+            let lsz = if l_hi > l_lo { l_hi - l_lo } else { 0u64 }
+            let rsz = if r_hi > r_lo { r_hi - r_lo } else { 0u64 }
+            if lsz < rsz {
+                if rsz > 1u64 {
+                    if sp >= 32u64 { return -30i32 }
+                    st_lo[sp] = r_lo
+                    st_hi[sp] = r_hi
+                    sp = sp + 1u64
+                }
+                lo = l_lo
+                hi = l_hi
+            } else {
+                if lsz > 1u64 {
+                    if sp >= 32u64 { return -30i32 }
+                    st_lo[sp] = l_lo
+                    st_hi[sp] = l_hi
+                    sp = sp + 1u64
+                }
+                lo = r_lo
+                hi = r_hi
+            }
+        }
+        if hi > lo + 1u64 {
+            let a = lo + 1u64
+            while a < hi {
+                let key = occs[a]
+                let b = a
+                while b > lo && occ_less(key, occs[b - 1u64]) {
+                    occs[b] = occs[b - 1u64]
+                    b = b - 1u64
+                }
+                occs[b] = key
+                a = a + 1u64
+            }
+        }
+    }
+    0i32
+}
+
+// === Stage M2: Topology Reconstruction ===
+
+@overflow(wrap)
+pub fn m2_topology_reconstruct(s: Schedule, m1: M1Result, mut out: TopoResult) -> i32 {
+    let layer_n: u64 = m1.snap_layers.len()
+    let seg_n: u64 = m1.snap_kept_count
+    if layer_n == 0u64 || s.layer_ids.len() != layer_n { return -1i32 }
+    if seg_n > m1.snap_layer_idx.len() || seg_n > m1.snap_seg_ids.len() ||
+       seg_n > m1.snap_tri_ids.len() || seg_n > m1.snap_x0.len() ||
+       seg_n > m1.snap_y0.len() || seg_n > m1.snap_x1.len() ||
+       seg_n > m1.snap_y1.len() {
+        return -2i32
+    }
+    let max_v: u64 = seg_n * 2u64
+
+    // Validate the layer tiling.
+    let expected_off: u64 = 0u64
+    for tl in 0u64..layer_n {
+        let ld = m1.snap_layers[tl]
+        let lc: u64 = ld.count.to_u64()
+        if ld.offset != expected_off || lc > (seg_n - expected_off) { return -3i32 }
+        expected_off = expected_off + lc
+    }
+    if expected_off != seg_n { return -3i32 }
+
+    // Caller-owned outputs start empty; counters reset.
+    out.layers.clear()
+    out.vertices.clear()
+    out.paths.clear()
+    out.path_verts.clear()
+    out.path_segs.clear()
+    out.open_chain_count = 0u64
+    out.degen_loop_count = 0u64
+    out.non_manifold_count = 0u64
+    out.layers.reserve(layer_n)
+    out.vertices.reserve(max_v)
+    out.paths.reserve(seg_n + 1u64)
+    out.path_verts.reserve(max_v)
+    out.path_segs.reserve(seg_n)
+
+    // Layer-local scratch.
+    let occs = Vec.with_capacity<Occ>(max_v)
+    let local_verts = Vec.with_capacity<LocalVert>(max_v)
+    let seg_va = Vec.with_capacity<u32>(seg_n)
+    let seg_vb = Vec.with_capacity<u32>(seg_n)
+    let visited = Vec.with_capacity<u8>(seg_n)
+    for _ in 0u64..seg_n {
+        seg_va.push(0u32)
+        seg_vb.push(0u32)
+        visited.push(0u8)
+    }
+
+    let out_v: u64 = 0u64
+    let out_p: u64 = 0u64
+    let out_pv: u64 = 0u64
+    let out_ps: u64 = 0u64
+    let open_total: u64 = 0u64
+    let degen_total: u64 = 0u64
+    let nm_total: u64 = 0u64
+
+    for li in 0u64..layer_n {
+        let desc = m1.snap_layers[li]
+        let lid: u64 = s.layer_ids[li]
+        let seg_base: u64 = desc.offset
+        let seg_cnt: u64 = desc.count.to_u64()
+        let v_base: u64 = out_v
+        let p_base: u64 = out_p
+        if seg_cnt == 0u64 {
+            out.layers.push(TopoLayer {
+                vertex_offset: v_base,
+                vertex_count: 0u32,
+                path_offset: p_base,
+                path_count: 0u32,
+            })
+            continue
+        }
+
+        // 1. Emit two occurrences per segment.
+        occs.clear()
+        for ls in 0u64..seg_cnt {
+            let si: u64 = seg_base + ls
+            let sid: u64 = m1.snap_seg_ids[si]
+            if m1.snap_layer_idx[si].to_u64() != li || sid == 0u64 || m1.snap_tri_ids[si] == 0u64 {
+                return -4i32
+            }
+            let x0: i64 = m1.snap_x0[si]
+            let y0: i64 = m1.snap_y0[si]
+            let x1: i64 = m1.snap_x1[si]
+            let y1: i64 = m1.snap_y1[si]
+            if x0 == x1 && y0 == y1 { return -4i32 }
+            let lim_c: i64 = 1_000_000_000_000i64
+            if x0 < -lim_c || x0 > lim_c || y0 < -lim_c || y0 > lim_c ||
+               x1 < -lim_c || x1 > lim_c || y1 < -lim_c || y1 > lim_c {
+                return -5i32
+            }
+            occs.push(Occ { x: x0, y: y0, segment_id: sid, segment_index: si.to_u32(), endpoint: 0u8 })
+            occs.push(Occ { x: x1, y: y1, segment_id: sid, segment_index: si.to_u32(), endpoint: 1u8 })
+        }
+        let occ_cnt: u64 = seg_cnt * 2u64
+
+        // 2. Sort occurrences by (x, y, segment_id, endpoint).
+        if occ_cnt > 1u64 {
+            let sres: i32 = occ_sort(mut occs, 0u64, occ_cnt)
+            if sres != 0i32 { return sres }
+        }
+
+        // 3. Cluster exact (x, y) into layer-local vertices.
+        local_verts.clear()
+        let lv_n: u64 = 0u64
+        let run_start: u64 = 0u64
+        while run_start < occ_cnt {
+            let head = occs[run_start]
+            let run_end: u64 = run_start + 1u64
+            while run_end < occ_cnt {
+                let nxt = occs[run_end]
+                if nxt.x != head.x || nxt.y != head.y { break }
+                run_end = run_end + 1u64
+            }
+            let deg: u64 = run_end - run_start
+            for ri in run_start..run_end {
+                let oc = occs[ri]
+                if oc.endpoint == 0u8 {
+                    seg_va[oc.segment_index.to_u64()] = lv_n.to_u32()
+                } else {
+                    seg_vb[oc.segment_index.to_u64()] = lv_n.to_u32()
+                }
+            }
+            let vid: u64 = topo_stable_id_child(lid, 11u8, lv_n)
+            local_verts.push(LocalVert {
+                occ_offset: run_start.to_u32(),
+                occ_count: deg.to_u32(),
+                walk_next: 0u32,
+                walk_segment: 0u32,
+            })
+            out.vertices.push(TopoVertex {
+                id: vid,
+                x: head.x,
+                y: head.y,
+                layer_index: li.to_u32(),
+                degree: deg.to_u32(),
+            })
+            if deg > 2u64 { nm_total = nm_total + 1u64 }
+            lv_n = lv_n + 1u64
+            run_start = run_end
+        }
+        out_v = out_v + lv_n
+
+        // 4. Walk trails: degree-1 vertices first, then lowest remaining vertex.
+        let layer_segs_emitted: u64 = 0u64
+        let layer_loops: u64 = 0u64
+        let layer_chains: u64 = 0u64
+        let cursor0: u64 = 0u64
+        let cursor1: u64 = 0u64
+
+        while layer_segs_emitted < seg_cnt {
+            let start_v: u64 = 0u64
+            let found_start = false
+            // Pass 0: degree-1 only.
+            while cursor0 < lv_n {
+                let lvc0 = local_verts[cursor0]
+                if lvc0.occ_count == 1u32 {
+                    let os0: u64 = lvc0.occ_offset.to_u64()
+                    let osi: u64 = occs[os0].segment_index.to_u64()
+                    if visited[osi] == 0u8 {
+                        start_v = cursor0
+                        found_start = true
+                        break
+                    }
+                }
+                cursor0 = cursor0 + 1u64
+            }
+            // Pass 1: any vertex with an unvisited edge.
+            if !found_start {
+                while cursor1 < lv_n {
+                    let lvc1 = local_verts[cursor1]
+                    let o_s: u64 = lvc1.occ_offset.to_u64()
+                    let o_e: u64 = o_s + lvc1.occ_count.to_u64()
+                    let has_u = false
+                    for sc in o_s..o_e {
+                        let ssi: u64 = occs[sc].segment_index.to_u64()
+                        if visited[ssi] == 0u8 {
+                            has_u = true
+                            break
+                        }
+                    }
+                    if has_u {
+                        start_v = cursor1
+                        found_start = true
+                        break
+                    }
+                    cursor1 = cursor1 + 1u64
+                }
+            }
+            if !found_start { break }
+
+            let cur_v: u64 = start_v
+            while true {
+                let lv_cur = local_verts[cur_v]
+                let o_start: u64 = lv_cur.occ_offset.to_u64()
+                let o_end: u64 = o_start + lv_cur.occ_count.to_u64()
+                let best_seg: u64 = 0u64
+                let best_nv: u64 = 0u64
+                let has_best = false
+                for si2 in o_start..o_end {
+                    let oc2 = occs[si2]
+                    let cseg: u64 = oc2.segment_index.to_u64()
+                    if visited[cseg] != 0u8 { continue }
+                    let cnv: u64 = seg_va[cseg].to_u64()
+                    if oc2.endpoint == 0u8 { cnv = seg_vb[cseg].to_u64() }
+                    if !has_best || cnv < best_nv {
+                        best_seg = cseg
+                        best_nv = cnv
+                        has_best = true
+                    }
+                }
+
+                if !has_best {
+                    if cur_v != start_v {
+                        // Emit the open chain that starts at start_v.
+                        let pv_st: u64 = out_pv
+                        let ps_st: u64 = out_ps
+                        let ev: u64 = start_v
+                        while true {
+                            out.path_verts.push((v_base + ev).to_u32())
+                            out_pv = out_pv + 1u64
+                            let lk = local_verts[ev]
+                            if lk.walk_next == 0u32 { break }
+                            out.path_segs.push(lk.walk_segment)
+                            out_ps = out_ps + 1u64
+                            let nxt_ev: u64 = (lk.walk_next - 1u32).to_u64()
+                            local_verts[ev] = LocalVert {
+                                occ_offset: lk.occ_offset,
+                                occ_count: lk.occ_count,
+                                walk_next: 0u32,
+                                walk_segment: 0u32,
+                            }
+                            ev = nxt_ev
+                        }
+                        let sc_c: u64 = out_ps - ps_st
+                        layer_segs_emitted = layer_segs_emitted + sc_c
+                        let cid: u64 = topo_stable_id_child(lid, 12u8, layer_chains)
+                        layer_chains = layer_chains + 1u64
+                        open_total = open_total + 1u64
+                        out.paths.push(TopoPath {
+                            area_lo: 0u64,
+                            area_hi: 0i64,
+                            id: cid,
+                            vertex_offset: pv_st,
+                            segment_offset: ps_st,
+                            layer_index: li.to_u32(),
+                            vertex_count: (out_pv - pv_st).to_u32(),
+                            segment_count: sc_c.to_u32(),
+                            kind: 2u8,
+                            winding: 0i8,
+                        })
+                        out_p = out_p + 1u64
+                    }
+                    break
+                }
+
+                visited[best_seg] = 1u8
+                local_verts[cur_v] = LocalVert {
+                    occ_offset: lv_cur.occ_offset,
+                    occ_count: lv_cur.occ_count,
+                    walk_next: (best_nv + 1u64).to_u32(),
+                    walk_segment: best_seg.to_u32(),
+                }
+                let nxt_active: bool = local_verts[best_nv].walk_next != 0u32
+                if nxt_active {
+                    // Emit the closed suffix that starts at best_nv.
+                    let pv_st2: u64 = out_pv
+                    let ps_st2: u64 = out_ps
+                    let ev2: u64 = best_nv
+                    let area: I128 = i128_zero()
+                    let fx: i64 = 0i64
+                    let fy: i64 = 0i64
+                    let px: i64 = 0i64
+                    let py: i64 = 0i64
+                    let first_pt = true
+                    while true {
+                        out.path_verts.push((v_base + ev2).to_u32())
+                        out_pv = out_pv + 1u64
+                        let vtx = out.vertices[v_base + ev2]
+                        if first_pt {
+                            fx = vtx.x
+                            fy = vtx.y
+                            px = vtx.x
+                            py = vtx.y
+                            first_pt = false
+                        } else {
+                            let ct: I128 = topo_cross_term(px, py, vtx.x, vtx.y)
+                            area = i128_add(area, ct)
+                            px = vtx.x
+                            py = vtx.y
+                        }
+                        let lk2 = local_verts[ev2]
+                        if lk2.walk_next == 0u32 { break }
+                        out.path_segs.push(lk2.walk_segment)
+                        out_ps = out_ps + 1u64
+                        let nxt_ev2: u64 = (lk2.walk_next - 1u32).to_u64()
+                        local_verts[ev2] = LocalVert {
+                            occ_offset: lk2.occ_offset,
+                            occ_count: lk2.occ_count,
+                            walk_next: 0u32,
+                            walk_segment: 0u32,
+                        }
+                        ev2 = nxt_ev2
+                        if ev2 == best_nv { break }
+                    }
+                    let pvc: u64 = out_pv - pv_st2
+                    let psc: u64 = out_ps - ps_st2
+                    layer_segs_emitted = layer_segs_emitted + psc
+                    let wind: i8 = 0i8
+                    if pvc >= 3u64 {
+                        let ct_c: I128 = topo_cross_term(px, py, fx, fy)
+                        area = i128_add(area, ct_c)
+                        wind = topo_i128_sign(area)
+                    } else {
+                        area = i128_zero()
+                    }
+                    let lid_p: u64 = topo_stable_id_child(lid, 7u8, layer_loops)
+                    layer_loops = layer_loops + 1u64
+                    let pkind: u8 = 1u8
+                    if wind == 0i8 {
+                        pkind = 3u8
+                        degen_total = degen_total + 1u64
+                    }
+                    out.paths.push(TopoPath {
+                        area_lo: area.lo,
+                        area_hi: area.hi,
+                        id: lid_p,
+                        vertex_offset: pv_st2,
+                        segment_offset: ps_st2,
+                        layer_index: li.to_u32(),
+                        vertex_count: pvc.to_u32(),
+                        segment_count: psc.to_u32(),
+                        kind: pkind,
+                        winding: wind,
+                    })
+                    out_p = out_p + 1u64
+                    if best_nv == start_v { break }
+                }
+                cur_v = best_nv
+            }
+        }
+
+        out.layers.push(TopoLayer {
+            vertex_offset: v_base,
+            vertex_count: lv_n.to_u32(),
+            path_offset: p_base,
+            path_count: (out_p - p_base).to_u32(),
+        })
+    }
+
+    out.open_chain_count = open_total
+    out.degen_loop_count = degen_total
+    out.non_manifold_count = nm_total
+    0i32
+}
+
+// === Hash (bit-exact with odin_ref hash_topology) ===
+
+@overflow(wrap)
+pub fn hash_topology(t: TopoResult) -> u64 {
+    let h = FNV_OFFSET
+    for l in t.layers {
+        h = fnv_u64_le(h, l.vertex_offset)
+        h = fnv_u32_le(h, l.vertex_count)
+        h = fnv_u64_le(h, l.path_offset)
+        h = fnv_u32_le(h, l.path_count)
+    }
+    for v in t.vertices {
+        h = fnv_u64_le(h, v.id)
+        h = fnv_i64_le(h, v.x)
+        h = fnv_i64_le(h, v.y)
+        h = fnv_u32_le(h, v.layer_index)
+        h = fnv_u32_le(h, v.degree)
+    }
+    for p in t.paths {
+        h = fnv_u64_le(h, p.area_lo)
+        h = fnv_i64_le(h, p.area_hi)
+        h = fnv_u64_le(h, p.id)
+        h = fnv_u64_le(h, p.vertex_offset)
+        h = fnv_u64_le(h, p.segment_offset)
+        h = fnv_u32_le(h, p.layer_index)
+        h = fnv_u32_le(h, p.vertex_count)
+        h = fnv_u32_le(h, p.segment_count)
+        h = fnv_u8(h, p.kind)
+        h = fnv_u8(h, p.winding.to_u8())
+    }
+    for vi in t.path_verts {
+        h = fnv_u32_le(h, vi)
+    }
+    for si in t.path_segs {
+        h = fnv_u32_le(h, si)
+    }
+    h
+}

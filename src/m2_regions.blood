@@ -1,0 +1,122 @@
+namespace blood_slice
+
+@inline
+fn signs_opp(a: i8, b: i8) -> bool {
+    (a == -1i8 && b == 1i8) || (a == 1i8 && b == -1i8)
+}
+
+pub fn r_seg_intersect(
+    ax: i64, ay: i64, bx: i64, by: i64,
+    cx: i64, cy: i64, dx: i64, dy: i64,
+) -> bool {
+    let ab_min_x = if bx < ax { bx } else { ax }
+    let ab_max_x = if bx < ax { ax } else { bx }
+    let ab_min_y = if by < ay { by } else { ay }
+    let ab_max_y = if by < ay { ay } else { by }
+    let cd_min_x = if dx < cx { dx } else { cx }
+    let cd_max_x = if dx < cx { cx } else { dx }
+    let cd_min_y = if dy < cy { dy } else { cy }
+    let cd_max_y = if dy < cy { cy } else { dy }
+    if ab_max_x < cd_min_x || cd_max_x < ab_min_x ||
+       ab_max_y < cd_min_y || cd_max_y < ab_min_y {
+        return false
+    }
+    let o0 = orient_2d(ax, ay, bx, by, cx, cy)
+    let o1 = orient_2d(ax, ay, bx, by, dx, dy)
+    if o0 == o1 && o0 != 0i8 { return false }
+
+    let o2 = orient_2d(cx, cy, dx, dy, ax, ay)
+    let o3 = orient_2d(cx, cy, dx, dy, bx, by)
+    if o2 == o3 && o2 != 0i8 {
+        if o0 == 0i8 && point_on_seg(cx, cy, ax, ay, bx, by) { return true }
+        if o1 == 0i8 && point_on_seg(dx, dy, ax, ay, bx, by) { return true }
+        return false
+    }
+    if o0 == 0i8 && point_on_seg(cx, cy, ax, ay, bx, by) { return true }
+    if o1 == 0i8 && point_on_seg(dx, dy, ax, ay, bx, by) { return true }
+    if o2 == 0i8 && point_on_seg(ax, ay, cx, cy, dx, dy) { return true }
+    if o3 == 0i8 && point_on_seg(bx, by, cx, cy, dx, dy) { return true }
+    signs_opp(o0, o1) && signs_opp(o2, o3)
+}
+
+pub fn r_point_in_poly(
+    poly_x: [i64], poly_y: [i64],
+    px: i64, py: i64,
+    directed: bool, next_x: i64, next_y: i64,
+) -> i32 {
+    let n = poly_x.len()
+    if n == 0u64 { return 0i32 }
+    if poly_y.len() != n { return -1i32 }
+    let use_ge = directed && next_y < py
+    let first_x = poly_x[0]
+    let first_y = poly_y[0]
+    let ax = first_x
+    let ay = first_y
+    let above_a = ay > py || (use_ge && ay == py)
+    let inside = false
+
+    for i in 0u64..n {
+        let bx = if i + 1u64 < n { poly_x[i + 1u64] } else { first_x }
+        let by = if i + 1u64 < n { poly_y[i + 1u64] } else { first_y }
+        let above_b = by > py || (use_ge && by == py)
+        if above_a == above_b {
+            if !directed {
+                if (ax == px && ay == py) || (bx == px && by == py) { return 2i32 }
+                if ay == by && ay == py && point_on_seg(px, py, ax, ay, bx, by) { return 2i32 }
+            }
+        } else {
+            let min_x = if bx < ax { bx } else { ax }
+            let max_x = if bx < ax { ax } else { bx }
+            if max_x >= px {
+                if min_x > px {
+                    inside = !inside
+                } else {
+                    let o = orient_2d(ax, ay, bx, by, px, py)
+                    if directed && o == 0i8 {
+                        o = orient_2d(ax, ay, bx, by, next_x, next_y)
+                    }
+                    if !directed && o == 0i8 && point_on_seg(px, py, ax, ay, bx, by) {
+                        return 2i32
+                    }
+                    if (by > ay && o == 1i8) || (by < ay && o == -1i8) {
+                        inside = !inside
+                    }
+                }
+            }
+        }
+        ax = bx
+        ay = by
+        above_a = above_b
+    }
+    if inside { 1i32 } else { 0i32 }
+}
+
+@inline
+pub fn r_bounds_overlap(
+    ax0: i64, ay0: i64, ax1: i64, ay1: i64,
+    bx0: i64, by0: i64, bx1: i64, by1: i64,
+) -> bool {
+    ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1
+}
+
+@inline
+pub fn r_bounds_contains(
+    ax0: i64, ay0: i64, ax1: i64, ay1: i64,
+    bx0: i64, by0: i64, bx1: i64, by1: i64,
+) -> bool {
+    ax0 <= bx0 && ay0 <= by0 && ax1 >= bx1 && ay1 >= by1
+}
+
+test "m2_regions predicates" {
+    let sq_x: [i64; 4] = [0i64, 100i64, 100i64, 0i64]
+    let sq_y: [i64; 4] = [0i64, 0i64, 100i64, 100i64]
+    assert r_point_in_poly(sq_x, sq_y, 50i64, 50i64, false, 0i64, 0i64) == 1i32
+    assert r_point_in_poly(sq_x, sq_y, 150i64, 50i64, false, 0i64, 0i64) == 0i32
+    assert r_point_in_poly(sq_x, sq_y, 0i64, 50i64, false, 0i64, 0i64) == 2i32
+    assert r_point_in_poly(sq_x, sq_y, 0i64, 0i64, false, 0i64, 0i64) == 2i32
+    assert r_seg_intersect(0i64, 0i64, 10i64, 10i64, 0i64, 10i64, 10i64, 0i64)
+    assert !r_seg_intersect(0i64, 0i64, 10i64, 0i64, 0i64, 1i64, 10i64, 1i64)
+    assert r_seg_intersect(-2_000_000_000_000i64, -2_000_000_000_000i64, 2_000_000_000_000i64, 2_000_000_000_000i64, -2_000_000_000_000i64, 2_000_000_000_000i64, 2_000_000_000_000i64, -2_000_000_000_000i64)
+    assert r_bounds_overlap(0i64, 0i64, 10i64, 10i64, 10i64, 10i64, 20i64, 20i64)
+    assert r_bounds_contains(0i64, 0i64, 10i64, 10i64, 2i64, 2i64, 8i64, 8i64)
+}

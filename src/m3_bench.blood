@@ -1,0 +1,260 @@
+namespace blood_slice
+
+// Deterministic M3 Boolean + Vatti benchmark & correctness check matching `odin_cmp/m3_bench.odin`.
+
+fn m3b_push_rect(mut px: Vec<i64>, mut py: Vec<i64>, mut off: Vec<u64>, mut cnt: Vec<u64>, x0: i64, y0: i64, x1: i64, y1: i64) {
+    off.push(px.len())
+    cnt.push(4u64)
+    px.push(x0); py.push(y0)
+    px.push(x1); py.push(y0)
+    px.push(x1); py.push(y1)
+    px.push(x0); py.push(y1)
+}
+
+fn m3b_build_grid(mut ctx: BoolCtx, side: i64) {
+    ctx.subj_px.clear(); ctx.subj_py.clear(); ctx.subj_offset.clear(); ctx.subj_count.clear()
+    ctx.clip_px.clear(); ctx.clip_py.clear(); ctx.clip_offset.clear(); ctx.clip_count.clear()
+    for iy in 0i64..side {
+        for ix in 0i64..side {
+            let sx = ix * 100i64
+            let sy = iy * 100i64
+            m3b_push_rect(mut ctx.subj_px, mut ctx.subj_py, mut ctx.subj_offset, mut ctx.subj_count, sx, sy, sx + 80i64, sy + 80i64)
+            let cx = sx + 30i64
+            let cy = sy + 30i64
+            m3b_push_rect(mut ctx.clip_px, mut ctx.clip_py, mut ctx.clip_offset, mut ctx.clip_count, cx, cy, cx + 80i64, cy + 80i64)
+        }
+    }
+}
+
+@overflow(wrap)
+fn m3b_hash_out(ctx: BoolCtx) -> u64 {
+    let h = FNV_OFFSET
+    let n = ctx.out_n_points
+    for i in 0u64..n {
+        h = fnv_i64_le(h, ctx.out_px[i])
+        h = fnv_i64_le(h, ctx.out_py[i])
+    }
+    h
+}
+
+pub fn run_m3_bench(iters: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let bctx = BoolCtx.new()
+    let vcmp = BoolCtx.new()
+    let vctx = VattiCtx.new()
+
+    // 5x5 grid across all 4 ops
+    m3b_build_grid(mut bctx, 5i64)
+    m3b_build_grid(mut vcmp, 5i64)
+    bctx.fill_rule = 1i32; vcmp.fill_rule = 1i32
+    for op in 1i32..5i32 {
+        bctx.operation = op; vcmp.operation = op
+        if m3_boolean_eval(mut bctx) != 0i32 || m3_vatti_eval(mut vcmp, mut vctx) != 0i32 { return 1i32 }
+        if bctx.out_n_paths != vcmp.out_n_paths || bctx.out_n_points != vcmp.out_n_points { return 1i32 }
+        for i in 0u64..bctx.out_n_points {
+            if bctx.out_px[i] != vcmp.out_px[i] || bctx.out_py[i] != vcmp.out_py[i] { return 1i32 }
+        }
+    }
+
+    // 10x10 dense overlapping square grid (800 edges, Xor)
+    m3b_build_grid(mut bctx, 10i64)
+    m3b_build_grid(mut vcmp, 10i64)
+    bctx.fill_rule = 1i32; vcmp.fill_rule = 1i32
+    bctx.operation = 4i32; vcmp.operation = 4i32
+    if m3_boolean_eval(mut bctx) != 0i32 || m3_vatti_eval(mut vcmp, mut vctx) != 0i32 { return 1i32 }
+    if bctx.out_n_paths != vcmp.out_n_paths || bctx.out_n_points != vcmp.out_n_points { return 1i32 }
+    for i in 0u64..bctx.out_n_points {
+        if bctx.out_px[i] != vcmp.out_px[i] || bctx.out_py[i] != vcmp.out_py[i] { return 1i32 }
+    }
+
+    let n_it = if iters == 0u64 { 1u64 } else { iters }
+    let tb0 = std.perf.now_ns()
+    for _ in 0u64..n_it {
+        if m3_boolean_eval(mut bctx) != 0i32 { return 1i32 }
+    }
+    let tb1 = std.perf.now_ns()
+    let tv0 = std.perf.now_ns()
+    for _ in 0u64..n_it {
+        if m3_vatti_eval(mut vcmp, mut vctx) != 0i32 { return 1i32 }
+    }
+    let tv1 = std.perf.now_ns()
+
+    let b_us = ((tb1 - tb0).to_f64() / 1000.0) / n_it.to_f64()
+    let v_us = ((tv1 - tv0).to_f64() / 1000.0) / n_it.to_f64()
+    let b = std.bytes.Bytes.new()
+    b.push_str("m3_bench iters="); b.push_u64(n_it)
+    b.push_str(" bool_paths="); b.push_u64(bctx.out_n_paths)
+    b.push_str(" bool_pts="); b.push_u64(bctx.out_n_points)
+    b.push_str(" bool_hash="); push_hex64(mut b, m3b_hash_out(bctx))
+    b.push_str(" vatti_paths="); b.push_u64(vcmp.out_n_paths)
+    b.push_str(" vatti_pts="); b.push_u64(vcmp.out_n_points)
+    b.push_str(" vatti_hash="); push_hex64(mut b, m3b_hash_out(vcmp))
+    b.push_str(" bool_us="); push_fixed3(mut b, b_us)
+    b.push_str(" vatti_us="); push_fixed3(mut b, v_us)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+    0i32
+}
+
+fn m3r_same_output(a: BoolCtx, b: BoolCtx) -> bool {
+    if a.out_n_paths != b.out_n_paths || a.out_n_points != b.out_n_points { return false }
+    let n = a.out_n_points
+    for i in 0u64..n {
+        if a.out_px[i] != b.out_px[i] || a.out_py[i] != b.out_py[i] { return false }
+    }
+    true
+}
+
+fn m3r_load_layer_pair(mut ctx: BoolCtx, topo: TopoResult, li: u64, dx: i64, dy: i64) {
+    ctx.subj_px.clear(); ctx.subj_py.clear(); ctx.subj_offset.clear(); ctx.subj_count.clear()
+    ctx.clip_px.clear(); ctx.clip_py.clear(); ctx.clip_offset.clear(); ctx.clip_count.clear()
+    let lay = topo.layers[li]
+    let p_off = lay.path_offset
+    let p_cnt = lay.path_count.to_u64()
+    for k in 0u64..p_cnt {
+        let p = topo.paths[p_off + k]
+        if p.kind != 1u8 || p.vertex_count < 3u32 { continue }
+        let vc = p.vertex_count.to_u64()
+        let vo = p.vertex_offset
+        ctx.subj_offset.push(ctx.subj_px.len())
+        ctx.subj_count.push(vc)
+        ctx.clip_offset.push(ctx.clip_px.len())
+        ctx.clip_count.push(vc)
+        for j in 0u64..vc {
+            let vi = topo.path_verts[vo + j].to_u64()
+            let v = topo.vertices[vi]
+            ctx.subj_px.push(v.x); ctx.subj_py.push(v.y)
+            ctx.clip_px.push(v.x + dx); ctx.clip_py.push(v.y + dy)
+        }
+    }
+    ctx.fill_rule = 0i32
+}
+
+@overflow(wrap)
+pub fn run_m3_real(
+    fixture: str,
+    m: Mesh,
+    step: i64,
+    iters: u64,
+    threads: u64,
+) -> i32 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sched = make_schedule(m, step)
+    let ws = E32Workspace.new()
+    let topo = TopoResult.new()
+    let er = if threads > 1u64 {
+        e32_slice_to_topo_par(m, sched, threads, mut ws, mut topo)
+    } else {
+        e32_slice_to_topo(m, sched, mut ws, mut topo)
+    }
+    if er.0 != 0i32 {
+        std.sys.Stdio.eprintln("m3_real: e32 failed rc=${er.0}")
+        return 1i32
+    }
+
+    let cands = Vec.new<u64>()
+    let n_layers = topo.layers.len()
+    for li in 0u64..n_layers {
+        let lay = topo.layers[li]
+        let pts: u64 = 0u64
+        let loops: u64 = 0u64
+        let p_off = lay.path_offset
+        let p_cnt = lay.path_count.to_u64()
+        for k in 0u64..p_cnt {
+            let p = topo.paths[p_off + k]
+            if p.kind == 1u8 && p.vertex_count >= 3u32 {
+                pts = pts + p.vertex_count.to_u64()
+                loops = loops + 1u64
+            }
+        }
+        if loops > 0u64 && pts >= 20u64 && pts <= 450u64 {
+            cands.push(li)
+        }
+    }
+    if cands.len() == 0u64 {
+        std.sys.Stdio.eprintln("m3_real: no suitable layers (20..450 pts)")
+        return 1i32
+    }
+
+    let picked = Vec.new<u64>()
+    if cands.len() <= 8u64 {
+        for li in cands { picked.push(li) }
+    } else {
+        let last = cands.len() - 1u64
+        for s in 0u64..8u64 {
+            let idx = (s * last) / 7u64
+            picked.push(cands[idx])
+        }
+    }
+
+    let bb = BoolCtx.new()
+    let bv = BoolCtx.new()
+    let vc = VattiCtx.new()
+    let total_edges: u64 = 0u64
+    let mismatches: u64 = 0u64
+    let agg_bool_h = FNV_OFFSET
+    let agg_vatti_h = FNV_OFFSET
+    let out_pts_sum: u64 = 0u64
+    let out_paths_sum: u64 = 0u64
+    let bool_ns: u64 = 0u64
+    let vatti_ns: u64 = 0u64
+    let n_it = if iters == 0u64 { 1u64 } else { iters }
+
+    for li in picked {
+        m3r_load_layer_pair(mut bb, topo, li, 200i64, 200i64)
+        m3r_load_layer_pair(mut bv, topo, li, 200i64, 200i64)
+        total_edges = total_edges + bb.subj_px.len() + bb.clip_px.len()
+        let op_idx: u64 = 0u64
+        while op_idx < 3u64 {
+            let op: i32 = if op_idx == 0u64 { 1i32 } else if op_idx == 1u64 { 2i32 } else { 4i32 }
+            bb.operation = op
+            bv.operation = op
+            let rb = m3_boolean_eval(mut bb)
+            let rv = m3_vatti_eval(mut bv, mut vc)
+            if rb != 0i32 || rv != 0i32 {
+                std.sys.Stdio.eprintln("m3_real: fail layer=${li} op=${op} rb=${rb} rv=${rv}")
+                return 1i32
+            }
+            if !m3r_same_output(bb, bv) {
+                mismatches = mismatches + 1u64
+                std.sys.Stdio.eprintln("m3_real: MISMATCH layer=${li} op=${op}")
+            }
+            let bh = m3b_hash_out(bb)
+            let vh = m3b_hash_out(bv)
+            agg_bool_h = fnv_u64_le(agg_bool_h, bh)
+            agg_vatti_h = fnv_u64_le(agg_vatti_h, vh)
+            out_pts_sum = out_pts_sum + bb.out_n_points
+            out_paths_sum = out_paths_sum + bb.out_n_paths
+            op_idx = op_idx + 1u64
+        }
+        bb.operation = 4i32
+        bv.operation = 4i32
+        let tb0 = std.perf.now_ns()
+        for _ in 0u64..n_it {
+            if m3_boolean_eval(mut bb) != 0i32 { return 1i32 }
+        }
+        let tb1 = std.perf.now_ns()
+        for _ in 0u64..n_it {
+            if m3_vatti_eval(mut bv, mut vc) != 0i32 { return 1i32 }
+        }
+        let tb2 = std.perf.now_ns()
+        bool_ns = bool_ns + (tb1 - tb0)
+        vatti_ns = vatti_ns + (tb2 - tb1)
+    }
+
+    let bool_us = (bool_ns.to_f64() / 1000.0) / n_it.to_f64()
+    let vatti_us = (vatti_ns.to_f64() / 1000.0) / n_it.to_f64()
+    let b = std.bytes.Bytes.new()
+    b.push_str("m3_real fixture="); b.push_str(fixture)
+    b.push_str(" layers="); b.push_u64(picked.len())
+    b.push_str(" edges="); b.push_u64(total_edges)
+    b.push_str(" iters="); b.push_u64(n_it)
+    b.push_str(" mismatches="); b.push_u64(mismatches)
+    b.push_str(" out_paths="); b.push_u64(out_paths_sum)
+    b.push_str(" out_pts="); b.push_u64(out_pts_sum)
+    b.push_str(" bool_hash="); push_hex64(mut b, agg_bool_h)
+    b.push_str(" vatti_hash="); push_hex64(mut b, agg_vatti_h)
+    b.push_str(" bool_us="); push_fixed3(mut b, bool_us)
+    b.push_str(" vatti_us="); push_fixed3(mut b, vatti_us)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+    if mismatches == 0u64 { 0i32 } else { 1i32 }
+}

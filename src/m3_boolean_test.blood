@@ -1,0 +1,115 @@
+namespace blood_slice
+
+fn push_rect(mut px: Vec<i64>, mut py: Vec<i64>, mut off: Vec<u64>, mut cnt: Vec<u64>, x0: i64, y0: i64, x1: i64, y1: i64) {
+    off.push(px.len())
+    cnt.push(4u64)
+    px.push(x0); py.push(y0)
+    px.push(x1); py.push(y0)
+    px.push(x1); py.push(y1)
+    px.push(x0); py.push(y1)
+}
+
+test "m3_boolean overlapping squares all 4 ops" {
+    // Subject: [0, 100] x [0, 100] (area 10,000, 2*area = 20,000)
+    // Clip:    [50, 150] x [0, 100] (overlap [50, 100] x [0, 100], area 5,000)
+    let ctx = BoolCtx.new()
+    push_rect(mut ctx.subj_px, mut ctx.subj_py, mut ctx.subj_offset, mut ctx.subj_count, 0i64, 0i64, 100i64, 100i64)
+    push_rect(mut ctx.clip_px, mut ctx.clip_py, mut ctx.clip_offset, mut ctx.clip_count, 50i64, 0i64, 150i64, 100i64)
+    ctx.fill_rule = 1i32 // Non_Zero
+
+    // 1 = Intersection -> area2 = 10,000
+    ctx.operation = 1i32
+    assert m3_boolean_eval(mut ctx) == 0i32
+    assert ctx.out_n_paths == 1u64
+    let a_int = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[0], ctx.out_count[0])
+    assert a_int.hi == 0i64 && a_int.lo == 10000u64
+
+    // 2 = Union -> area2 = 30,000
+    ctx.operation = 2i32
+    assert m3_boolean_eval(mut ctx) == 0i32
+    assert ctx.out_n_paths == 1u64
+    let a_uni = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[0], ctx.out_count[0])
+    assert a_uni.hi == 0i64 && a_uni.lo == 30000u64
+
+    // 3 = Difference -> area2 = 10,000
+    ctx.operation = 3i32
+    assert m3_boolean_eval(mut ctx) == 0i32
+    assert ctx.out_n_paths == 1u64
+    let a_dif = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[0], ctx.out_count[0])
+    assert a_dif.hi == 0i64 && a_dif.lo == 10000u64
+
+    // 4 = Xor -> 2 disjoint squares, each area2 = 10,000
+    ctx.operation = 4i32
+    assert m3_boolean_eval(mut ctx) == 0i32
+    assert ctx.out_n_paths == 2u64
+    let a_x0 = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[0], ctx.out_count[0])
+    let a_x1 = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[1], ctx.out_count[1])
+    assert a_x0.hi == 0i64 && a_x0.lo == 10000u64
+    assert a_x1.hi == 0i64 && a_x1.lo == 10000u64
+}
+
+test "m3_boolean huge I128 coordinates" {
+    let d: i64 = 400_000_000_000i64
+    let ctx = BoolCtx.new()
+    push_rect(mut ctx.subj_px, mut ctx.subj_py, mut ctx.subj_offset, mut ctx.subj_count, -d, -d, d, d)
+    push_rect(mut ctx.clip_px, mut ctx.clip_py, mut ctx.clip_offset, mut ctx.clip_count, 0i64, -d, d, d)
+    ctx.fill_rule = 0i32
+    ctx.operation = 1i32
+    assert m3_boolean_eval(mut ctx) == 0i32
+    assert ctx.out_n_paths == 1u64
+    // expected area2 = 2 * d * (2 * d) = 4 * d^2 = 640_000_000_000_000_000_000_000
+    let a = p_path_area_2(ctx.out_px, ctx.out_py, ctx.out_offset[0], ctx.out_count[0])
+    let expected = i128_mul_i64(2i64 * d, 2i64 * d)
+    assert i128_cmp(a, expected) == 0i8
+}
+
+test "m3_vatti matches m3_boolean on all 4 ops and 5x5 grid" {
+    let bctx = BoolCtx.new()
+    let vctx = VattiCtx.new()
+    let vctx_cmp = BoolCtx.new()
+    push_rect(mut bctx.subj_px, mut bctx.subj_py, mut bctx.subj_offset, mut bctx.subj_count, 0i64, 0i64, 100i64, 100i64)
+    push_rect(mut bctx.clip_px, mut bctx.clip_py, mut bctx.clip_offset, mut bctx.clip_count, 50i64, 0i64, 150i64, 100i64)
+    push_rect(mut vctx_cmp.subj_px, mut vctx_cmp.subj_py, mut vctx_cmp.subj_offset, mut vctx_cmp.subj_count, 0i64, 0i64, 100i64, 100i64)
+    push_rect(mut vctx_cmp.clip_px, mut vctx_cmp.clip_py, mut vctx_cmp.clip_offset, mut vctx_cmp.clip_count, 50i64, 0i64, 150i64, 100i64)
+    bctx.fill_rule = 1i32
+    vctx_cmp.fill_rule = 1i32
+    for op in 1i32..5i32 {
+        bctx.operation = op
+        vctx_cmp.operation = op
+        assert m3_boolean_eval(mut bctx) == 0i32
+        assert m3_vatti_eval(mut vctx_cmp, mut vctx) == 0i32
+        assert vctx_cmp.out_n_paths == bctx.out_n_paths
+        assert vctx_cmp.out_n_points == bctx.out_n_points
+        for i in 0u64..bctx.out_n_points {
+            assert vctx_cmp.out_px[i] == bctx.out_px[i]
+            assert vctx_cmp.out_py[i] == bctx.out_py[i]
+        }
+    }
+
+    // Dense 5x5 overlapping square grid (25 subj + 25 clip = 200 edges)
+    let gb = BoolCtx.new()
+    let gv = BoolCtx.new()
+    let gvc = VattiCtx.new()
+    for iy in 0i64..5i64 {
+        for ix in 0i64..5i64 {
+            let sx = ix * 100i64
+            let sy = iy * 100i64
+            push_rect(mut gb.subj_px, mut gb.subj_py, mut gb.subj_offset, mut gb.subj_count, sx, sy, sx + 80i64, sy + 80i64)
+            push_rect(mut gv.subj_px, mut gv.subj_py, mut gv.subj_offset, mut gv.subj_count, sx, sy, sx + 80i64, sy + 80i64)
+            let cx = sx + 30i64
+            let cy = sy + 30i64
+            push_rect(mut gb.clip_px, mut gb.clip_py, mut gb.clip_offset, mut gb.clip_count, cx, cy, cx + 80i64, cy + 80i64)
+            push_rect(mut gv.clip_px, mut gv.clip_py, mut gv.clip_offset, mut gv.clip_count, cx, cy, cx + 80i64, cy + 80i64)
+        }
+    }
+    gb.operation = 4i32; gb.fill_rule = 1i32 // Xor
+    gv.operation = 4i32; gv.fill_rule = 1i32
+    assert m3_boolean_eval(mut gb) == 0i32
+    assert m3_vatti_eval(mut gv, mut gvc) == 0i32
+    assert gv.out_n_paths == gb.out_n_paths
+    assert gv.out_n_points == gb.out_n_points
+    for i in 0u64..gb.out_n_points {
+        assert gv.out_px[i] == gb.out_px[i]
+        assert gv.out_py[i] == gb.out_py[i]
+    }
+}

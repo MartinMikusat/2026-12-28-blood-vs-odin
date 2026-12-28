@@ -1,0 +1,2043 @@
+namespace blood_slice
+
+// M3 boolean: polygon boolean ops (Intersection/Union/Difference/Xor).
+// Port of unit hw_printer_m3_boolean (m3_boolean.an + m3_boolean_body.an).
+// The .an unit takes caller-allocated scratch/output slices; here every buffer
+// lives on `mut ctx: BoolCtx` and is pre-sized in BoolCtx.new().
+
+const BOOL_MAX_SEGS: u64 = 2048u64
+const BOOL_MAX_SPLITS: u64 = 8192u64
+const BOOL_MAX_EDGES: u64 = 8192u64
+const BOOL_MAX_RAW_PTS: u64 = 65536u64
+const BOOL_MAX_RAW_PATHS: u64 = 4096u64
+
+pub struct BoolCtx {
+    // Operation: 1=Intersection, 2=Union, 3=Difference, 4=Xor
+    // Fill rule: 0=Even_Odd, 1=Non_Zero, 2=Positive, 3=Negative
+    pub operation: i32,
+    pub fill_rule: i32,
+
+    // Subject polygon set
+    pub subj_px: Vec<i64>,
+    pub subj_py: Vec<i64>,
+    pub subj_offset: Vec<u64>,
+    pub subj_count: Vec<u64>,
+
+    // Clip polygon set
+    pub clip_px: Vec<i64>,
+    pub clip_py: Vec<i64>,
+    pub clip_offset: Vec<u64>,
+    pub clip_count: Vec<u64>,
+
+    // Scratch (raw segments, split lists, edges, loops)
+    pub seg_ax: Vec<i64>,
+    pub seg_ay: Vec<i64>,
+    pub seg_bx: Vec<i64>,
+    pub seg_by: Vec<i64>,
+    pub seg_min_x: Vec<i64>,
+    pub seg_max_x: Vec<i64>,
+    pub seg_min_y: Vec<i64>,
+    pub seg_max_y: Vec<i64>,
+    pub seg_order: Vec<u32>,
+    pub split_seg: Vec<u32>,
+    pub split_t: Vec<f64>,
+    pub split_px: Vec<i64>,
+    pub split_py: Vec<i64>,
+    pub split_order: Vec<u32>,
+    // Per-segment CSR split cursor scratch (len >= max_segs + 1)
+    pub split_head: Vec<u32>,
+    pub split_cnt: Vec<u32>,
+    // Split winding edges (subject then clip)
+    pub w_ax: Vec<i64>,
+    pub w_ay: Vec<i64>,
+    pub w_bx: Vec<i64>,
+    pub w_by: Vec<i64>,
+    // Deduplicated undirected candidate edges -> kept directed boundary edges
+    pub b_ax: Vec<i64>,
+    pub b_ay: Vec<i64>,
+    pub b_bx: Vec<i64>,
+    pub b_by: Vec<i64>,
+    pub b_used: Vec<u8>,
+    pub b_order: Vec<u32>,
+    // Loop trace / split / cleanup scratch
+    pub loop_px: Vec<i64>,
+    pub loop_py: Vec<i64>,
+    pub clean_px: Vec<i64>,
+    pub clean_py: Vec<i64>,
+    pub active_px: Vec<i64>,
+    pub active_py: Vec<i64>,
+    pub raw_px: Vec<i64>,
+    pub raw_py: Vec<i64>,
+    pub raw_off: Vec<u64>,
+    pub raw_cnt: Vec<u64>,
+    pub raw_area_lo: Vec<u64>,
+    pub raw_area_hi: Vec<i64>,
+    pub raw_rot: Vec<u64>,
+    pub sort_idx: Vec<u32>,
+
+    // Output canonical polygon set
+    pub out_px: Vec<i64>,
+    pub out_py: Vec<i64>,
+    pub out_offset: Vec<u64>,
+    pub out_count: Vec<u64>,
+    pub out_n_points: u64,
+    pub out_n_paths: u64,
+    pub out_error: i32,
+}
+
+pub fn BoolCtx.new() -> BoolCtx {
+    // Inputs are pushed by the caller; scratch buffers are pre-sized to the caps
+    // the .an unit reads back through intr len().
+    let subj_px = Vec.new<i64>()
+    let subj_py = Vec.new<i64>()
+    let subj_offset = Vec.new<u64>()
+    let subj_count = Vec.new<u64>()
+    let clip_px = Vec.new<i64>()
+    let clip_py = Vec.new<i64>()
+    let clip_offset = Vec.new<u64>()
+    let clip_count = Vec.new<u64>()
+
+    let seg_ax = Vec.new<i64>()
+    let seg_ay = Vec.new<i64>()
+    let seg_bx = Vec.new<i64>()
+    let seg_by = Vec.new<i64>()
+    let seg_min_x = Vec.new<i64>()
+    let seg_max_x = Vec.new<i64>()
+    let seg_min_y = Vec.new<i64>()
+    let seg_max_y = Vec.new<i64>()
+    let seg_order = Vec.new<u32>()
+    let split_cnt = Vec.new<u32>()
+    for _ in 0u64..BOOL_MAX_SEGS {
+        seg_ax.push(0i64)
+        seg_ay.push(0i64)
+        seg_bx.push(0i64)
+        seg_by.push(0i64)
+        seg_min_x.push(0i64)
+        seg_max_x.push(0i64)
+        seg_min_y.push(0i64)
+        seg_max_y.push(0i64)
+        seg_order.push(0u32)
+        split_cnt.push(0u32)
+    }
+
+    let split_head = Vec.new<u32>()
+    for _ in 0u64..(BOOL_MAX_SEGS + 1u64) {
+        split_head.push(0u32)
+    }
+
+    let split_seg = Vec.new<u32>()
+    let split_t = Vec.new<f64>()
+    let split_px = Vec.new<i64>()
+    let split_py = Vec.new<i64>()
+    let split_order = Vec.new<u32>()
+    for _ in 0u64..BOOL_MAX_SPLITS {
+        split_seg.push(0u32)
+        split_t.push(0.0)
+        split_px.push(0i64)
+        split_py.push(0i64)
+        split_order.push(0u32)
+    }
+
+    let w_ax = Vec.new<i64>()
+    let w_ay = Vec.new<i64>()
+    let w_bx = Vec.new<i64>()
+    let w_by = Vec.new<i64>()
+    let b_ax = Vec.new<i64>()
+    let b_ay = Vec.new<i64>()
+    let b_bx = Vec.new<i64>()
+    let b_by = Vec.new<i64>()
+    let b_used = Vec.new<u8>()
+    let b_order = Vec.new<u32>()
+    let loop_px = Vec.new<i64>()
+    let loop_py = Vec.new<i64>()
+    let clean_px = Vec.new<i64>()
+    let clean_py = Vec.new<i64>()
+    let active_px = Vec.new<i64>()
+    let active_py = Vec.new<i64>()
+    for _ in 0u64..BOOL_MAX_EDGES {
+        w_ax.push(0i64)
+        w_ay.push(0i64)
+        w_bx.push(0i64)
+        w_by.push(0i64)
+        b_ax.push(0i64)
+        b_ay.push(0i64)
+        b_bx.push(0i64)
+        b_by.push(0i64)
+        b_used.push(0u8)
+        b_order.push(0u32)
+        loop_px.push(0i64)
+        loop_py.push(0i64)
+        clean_px.push(0i64)
+        clean_py.push(0i64)
+        active_px.push(0i64)
+        active_py.push(0i64)
+    }
+
+    let raw_px = Vec.new<i64>()
+    let raw_py = Vec.new<i64>()
+    let out_px = Vec.new<i64>()
+    let out_py = Vec.new<i64>()
+    for _ in 0u64..BOOL_MAX_RAW_PTS {
+        raw_px.push(0i64)
+        raw_py.push(0i64)
+        out_px.push(0i64)
+        out_py.push(0i64)
+    }
+
+    let raw_off = Vec.new<u64>()
+    let raw_cnt = Vec.new<u64>()
+    let raw_area_lo = Vec.new<u64>()
+    let raw_area_hi = Vec.new<i64>()
+    let raw_rot = Vec.new<u64>()
+    let sort_idx = Vec.new<u32>()
+    let out_offset = Vec.new<u64>()
+    let out_count = Vec.new<u64>()
+    for _ in 0u64..BOOL_MAX_RAW_PATHS {
+        raw_off.push(0u64)
+        raw_cnt.push(0u64)
+        raw_area_lo.push(0u64)
+        raw_area_hi.push(0i64)
+        raw_rot.push(0u64)
+        sort_idx.push(0u32)
+        out_offset.push(0u64)
+        out_count.push(0u64)
+    }
+
+    BoolCtx {
+        operation: 0i32,
+        fill_rule: 0i32,
+        subj_px,
+        subj_py,
+        subj_offset,
+        subj_count,
+        clip_px,
+        clip_py,
+        clip_offset,
+        clip_count,
+        seg_ax,
+        seg_ay,
+        seg_bx,
+        seg_by,
+        seg_min_x,
+        seg_max_x,
+        seg_min_y,
+        seg_max_y,
+        seg_order,
+        split_seg,
+        split_t,
+        split_px,
+        split_py,
+        split_order,
+        split_head,
+        split_cnt,
+        w_ax,
+        w_ay,
+        w_bx,
+        w_by,
+        b_ax,
+        b_ay,
+        b_bx,
+        b_by,
+        b_used,
+        b_order,
+        loop_px,
+        loop_py,
+        clean_px,
+        clean_py,
+        active_px,
+        active_py,
+        raw_px,
+        raw_py,
+        raw_off,
+        raw_cnt,
+        raw_area_lo,
+        raw_area_hi,
+        raw_rot,
+        sort_idx,
+        out_px,
+        out_py,
+        out_offset,
+        out_count,
+        out_n_points: 0u64,
+        out_n_paths: 0u64,
+        out_error: 0i32,
+    }
+}
+
+// === 128-bit helpers (not in common_i128) ===
+
+@overflow(wrap)
+@inline(always)
+fn b_u128_mul_lo(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> U128 {
+    let x0: u64 = a_lo & 0xffff_ffffu64
+    let x1: u64 = a_lo >> 32u64
+    let y0: u64 = b_lo & 0xffff_ffffu64
+    let y1: u64 = b_lo >> 32u64
+    let p00: u64 = x0 * y0
+    let p01: u64 = x0 * y1
+    let p10: u64 = x1 * y0
+    let p11: u64 = x1 * y1
+    let mid1: u64 = (p00 >> 32u64) + (p01 & 0xffff_ffffu64)
+    let mid2: u64 = mid1 + (p10 & 0xffff_ffffu64)
+    let lo: u64 = (p00 & 0xffff_ffffu64) | (mid2 << 32u64)
+    let hi: u64 = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid2 >> 32u64) + (a_lo * b_hi) + (a_hi * b_lo)
+    U128 { lo, hi }
+}
+
+@overflow(wrap)
+@inline(always)
+fn b_i128_mul_i128_lo(a: I128, b: I128) -> I128 {
+    let r: U128 = b_u128_mul_lo(a.lo, a.hi.to_u64(), b.lo, b.hi.to_u64())
+    I128 { lo: r.lo, hi: r.hi.to_i64() }
+}
+
+@overflow(wrap)
+@inline(always)
+fn b_i128_to_f64(a: I128) -> f64 {
+    if a.hi < 0i64 {
+        let mag: I128 = i128_neg(a)
+        return -((mag.hi.to_u64().to_f64()) * 18446744073709551616.0 + mag.lo.to_f64())
+    }
+    (a.hi.to_u64().to_f64()) * 18446744073709551616.0 + a.lo.to_f64()
+}
+
+@overflow(wrap)
+fn b_u128_div_u128(n_lo: u64, n_hi: u64, d_lo: u64, d_hi: u64) -> U128 {
+    if d_lo == 0u64 && d_hi == 0u64 {
+        return U128 { lo: 0u64, hi: 0u64 }
+    }
+    let q_lo: u64 = 0u64
+    let q_hi: u64 = 0u64
+    let r_lo: u64 = 0u64
+    let r_hi: u64 = 0u64
+    let bit: u64 = 128u64
+    if n_hi == 0u64 && d_hi == 0u64 {
+        return U128 { lo: n_lo / d_lo, hi: 0u64 }
+    }
+    if d_hi != 0u64 || n_hi < d_lo {
+        // The first 64 steps only shift n_hi into the remainder (no quotient bits).
+        r_lo = n_hi
+        bit = 64u64
+    }
+    while true {
+        if bit == 0u64 { break }
+        bit = bit - 1u64
+        let nbit: u64 = 0u64
+        if bit >= 64u64 {
+            nbit = (n_hi >> (bit - 64u64)) & 1u64
+        } else {
+            nbit = (n_lo >> bit) & 1u64
+        }
+        let r_ov: bool = (r_hi & 0x8000_0000_0000_0000u64) != 0u64
+        r_hi = (r_hi << 1u64) | (r_lo >> 63u64)
+        r_lo = (r_lo << 1u64) | nbit
+        if r_ov || r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo) {
+            let borrow: u64 = 0u64
+            if r_lo < d_lo { borrow = 1u64 }
+            r_lo = r_lo - d_lo
+            r_hi = (r_hi - d_hi) - borrow
+            if bit >= 64u64 {
+                q_hi = q_hi | (1u64 << (bit - 64u64))
+            } else {
+                q_lo = q_lo | (1u64 << bit)
+            }
+        }
+    }
+    U128 { lo: q_lo, hi: q_hi }
+}
+
+@overflow(wrap)
+fn b_round_coord(origin: i64, delta: i64, num: I128, den: I128) -> i64 {
+    // Assumes den > 0 and |delta * num| fits in I128. Round half ties toward +infinity.
+    let lim_i64: i64 = 1_000_000_000i64
+    if den.hi == 0i64 && den.lo <= 0x3fff_ffff_ffff_ffffu64 &&
+       delta >= -lim_i64 && delta <= lim_i64 &&
+       ((num.hi == 0i64 && num.lo <= 4_000_000_000u64) ||
+        (num.hi == -1i64 && num.lo >= 0xffff_ffff_1194_d800u64)) {
+        let n_i64: i64 = num.lo.to_i64()
+        let d_i64: i64 = den.lo.to_i64()
+        let off_i64: i64 = delta * n_i64
+        let q_i64: i64 = off_i64 / d_i64
+        let r_i64: i64 = off_i64 - q_i64 * d_i64
+        if r_i64 < 0i64 {
+            if (-(r_i64 * 2i64)) > d_i64 { return origin + (q_i64 - 1i64) }
+            return origin + q_i64
+        }
+        if (r_i64 * 2i64) >= d_i64 { return origin + (q_i64 + 1i64) }
+        return origin + q_i64
+    }
+    let offset: I128 = b_i128_mul_i128_lo(i128_from_i64(delta), num)
+    let neg: bool = offset.hi < 0i64
+    let abs_off: I128 = offset
+    if neg { abs_off = i128_neg(offset) }
+    let q_u: U128 = b_u128_div_u128(abs_off.lo, abs_off.hi.to_u64(), den.lo, den.hi.to_u64())
+    let prod: U128 = b_u128_mul_lo(q_u.lo, q_u.hi, den.lo, den.hi.to_u64())
+    let rem_u: I128 = i128_sub(abs_off, I128 { lo: prod.lo, hi: prod.hi.to_i64() })
+    let twice_rem: I128 = i128_add(rem_u, rem_u)
+    let cmp: i8 = i128_cmp(twice_rem, den)
+    let qi: i64 = q_u.lo.to_i64()
+    if neg {
+        qi = 0i64 - qi
+        if cmp > 0i8 { qi = qi - 1i64 }
+    } else {
+        if cmp >= 0i8 { qi = qi + 1i64 }
+    }
+    origin + qi
+}
+
+// === Predicates ===
+
+// Exact test for a*b - c*d != 0.
+@overflow(wrap)
+@inline(always)
+fn b_cross_nonzero(a: i64, b: i64, c: i64, d: i64) -> bool {
+    let lim: i64 = 2_000_000_000i64
+    if a >= -lim && a <= lim && b >= -lim && b <= lim &&
+       c >= -lim && c <= lim && d >= -lim && d <= lim {
+        return a * b != c * d
+    }
+    let cr: I128 = i128_sub(i128_mul_i64(a, b), i128_mul_i64(c, d))
+    cr.lo != 0u64 || cr.hi != 0i64
+}
+
+@inline(always)
+fn b_fill_inside(w: i32, rule: i32) -> bool {
+    if rule == 0i32 { return (w & 1i32) != 0i32 }
+    if rule == 1i32 { return w != 0i32 }
+    if rule == 2i32 { return w > 0i32 }
+    w < 0i32
+}
+
+@inline(always)
+fn b_eval_op(in_s: bool, in_c: bool, op: i32) -> bool {
+    if op == 1i32 { return in_s && in_c }
+    if op == 2i32 { return in_s || in_c }
+    if op == 3i32 { return in_s && !in_c }
+    if op == 4i32 { return in_s != in_c }
+    false
+}
+
+@overflow(wrap)
+@inline(always)
+fn b_cw_turn_less(rx: i64, ry: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    // |2e9 * 2e9| = 4e18; 4e18 + 4e18 = 8e18 < i64::MAX = 9.22e18 -> no overflow.
+    let lim: i64 = 2_000_000_000i64
+    if rx >= -lim && rx <= lim && ry >= -lim && ry <= lim &&
+       ax >= -lim && ax <= lim && ay >= -lim && ay <= lim &&
+       bx >= -lim && bx <= lim && by >= -lim && by <= lim {
+        let a_cr: i64 = rx * ay - ry * ax
+        let b_cr: i64 = rx * by - ry * bx
+        let a_dt: i64 = rx * ax + ry * ay
+        let b_dt: i64 = rx * bx + ry * by
+        let a_first_s: bool = a_cr < 0i64 || (a_cr == 0i64 && a_dt < 0i64)
+        let b_first_s: bool = b_cr < 0i64 || (b_cr == 0i64 && b_dt < 0i64)
+        if a_first_s != b_first_s { return a_first_s }
+        return (ax * by - ay * bx) < 0i64
+    }
+    let zero: I128 = i128_zero()
+    let a_cross: I128 = i128_sub(i128_mul_i64(rx, ay), i128_mul_i64(ry, ax))
+    let b_cross: I128 = i128_sub(i128_mul_i64(rx, by), i128_mul_i64(ry, bx))
+    let a_dot: I128 = i128_add(i128_mul_i64(rx, ax), i128_mul_i64(ry, ay))
+    let b_dot: I128 = i128_add(i128_mul_i64(rx, bx), i128_mul_i64(ry, by))
+    let ac: i8 = i128_cmp(a_cross, zero)
+    let bc: i8 = i128_cmp(b_cross, zero)
+    let a_first_b: bool = ac < 0i8 || (ac == 0i8 && i128_cmp(a_dot, zero) < 0i8)
+    let b_first_b: bool = bc < 0i8 || (bc == 0i8 && i128_cmp(b_dot, zero) < 0i8)
+    if a_first_b != b_first_b { return a_first_b }
+    let turn: I128 = i128_sub(i128_mul_i64(ax, by), i128_mul_i64(ay, bx))
+    i128_cmp(turn, zero) < 0i8
+}
+
+// === Sorts (binary heap) ===
+
+@overflow(wrap)
+fn b_seg_order_sift(mut ctx: BoolCtx, n: u64, start: u64) -> i32 {
+    let pos: u64 = start
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= n { break }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n {
+            let ri: u32 = ctx.seg_order[right]
+            let bi: u32 = ctx.seg_order[best]
+            let rx: i64 = ctx.seg_min_x[ri.to_u64()]
+            let bx: i64 = ctx.seg_min_x[bi.to_u64()]
+            if rx > bx || (rx == bx && ri > bi) { best = right }
+        }
+        let pi: u32 = ctx.seg_order[pos]
+        let bi2: u32 = ctx.seg_order[best]
+        let px: i64 = ctx.seg_min_x[pi.to_u64()]
+        let bx2: i64 = ctx.seg_min_x[bi2.to_u64()]
+        if px > bx2 || (px == bx2 && pi >= bi2) { break }
+        ctx.seg_order[pos] = bi2
+        ctx.seg_order[best] = pi
+        pos = best
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn b_sort_segs(mut ctx: BoolCtx, n: u64) -> i32 {
+    for i in 0u64..n { ctx.seg_order[i] = i.to_u32() }
+    if n < 2u64 { return 0i32 }
+    let stk_lo: [u64; 64] = [0u64; 64]
+    let stk_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    stk_lo[0] = 0u64
+    stk_hi[0] = n - 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo: u64 = stk_lo[sp]
+        let hi: u64 = stk_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 24u64 {
+            let a: u64 = lo + 1u64
+            while a <= hi {
+                let key: u32 = ctx.seg_order[a]
+                let kx: i64 = ctx.seg_min_x[key.to_u64()]
+                let j: u64 = a
+                while j > lo {
+                    let prev: u32 = ctx.seg_order[j - 1u64]
+                    let px: i64 = ctx.seg_min_x[prev.to_u64()]
+                    if px < kx || (px == kx && prev <= key) { break }
+                    ctx.seg_order[j] = prev
+                    j = j - 1u64
+                }
+                ctx.seg_order[j] = key
+                a = a + 1u64
+            }
+            continue
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let a0: u32 = ctx.seg_order[lo]
+        let a1: u32 = ctx.seg_order[mid]
+        let a2: u32 = ctx.seg_order[hi]
+        let x0: i64 = ctx.seg_min_x[a0.to_u64()]
+        let x1: i64 = ctx.seg_min_x[a1.to_u64()]
+        let x2: i64 = ctx.seg_min_x[a2.to_u64()]
+        if x1 < x0 || (x1 == x0 && a1 < a0) { let t: u32 = a0; a0 = a1; a1 = t; let tx: i64 = x0; x0 = x1; x1 = tx }
+        if x2 < x1 || (x2 == x1 && a2 < a1) {
+            let t: u32 = a1; a1 = a2; a2 = t; let tx: i64 = x1; x1 = x2; x2 = tx
+            if x1 < x0 || (x1 == x0 && a1 < a0) { let t2: u32 = a0; a0 = a1; a1 = t2; let tx2: i64 = x0; x0 = x1; x1 = tx2 }
+        }
+        ctx.seg_order[lo] = a0
+        ctx.seg_order[mid] = a1
+        ctx.seg_order[hi] = a2
+        let piv: u32 = a1
+        let piv_x: i64 = x1
+        let i: u64 = lo
+        let j: u64 = hi
+        while true {
+            while true {
+                let vi: u32 = ctx.seg_order[i]
+                let vx: i64 = ctx.seg_min_x[vi.to_u64()]
+                if vx < piv_x || (vx == piv_x && vi < piv) { i = i + 1u64 } else { break }
+            }
+            while true {
+                let vj: u32 = ctx.seg_order[j]
+                let vx: i64 = ctx.seg_min_x[vj.to_u64()]
+                if vx > piv_x || (vx == piv_x && vj > piv) { j = j - 1u64 } else { break }
+            }
+            if i >= j { break }
+            let t: u32 = ctx.seg_order[i]
+            ctx.seg_order[i] = ctx.seg_order[j]
+            ctx.seg_order[j] = t
+            i = i + 1u64
+            j = j - 1u64
+        }
+        let left_len: u64 = j - lo
+        let right_len: u64 = hi - (j + 1u64)
+        if left_len > right_len {
+            if j > lo { stk_lo[sp] = lo; stk_hi[sp] = j; sp = sp + 1u64 }
+            if j + 1u64 < hi { stk_lo[sp] = j + 1u64; stk_hi[sp] = hi; sp = sp + 1u64 }
+        } else {
+            if j + 1u64 < hi { stk_lo[sp] = j + 1u64; stk_hi[sp] = hi; sp = sp + 1u64 }
+            if j > lo { stk_lo[sp] = lo; stk_hi[sp] = j; sp = sp + 1u64 }
+        }
+    }
+    0i32
+}
+
+@inline(always)
+fn b_edge_less(ctx: BoolCtx, ia: u64, ib: u64) -> bool {
+    if ctx.b_ax[ia] != ctx.b_ax[ib] { return ctx.b_ax[ia] < ctx.b_ax[ib] }
+    if ctx.b_ay[ia] != ctx.b_ay[ib] { return ctx.b_ay[ia] < ctx.b_ay[ib] }
+    if ctx.b_bx[ia] != ctx.b_bx[ib] { return ctx.b_bx[ia] < ctx.b_bx[ib] }
+    ctx.b_by[ia] < ctx.b_by[ib]
+}
+
+@inline(always)
+fn b_edge_order_less(ctx: BoolCtx, ia: u64, ib: u64) -> bool {
+    let ax: i64 = ctx.b_ax[ia]
+    let bx: i64 = ctx.b_ax[ib]
+    if ax != bx { return ax < bx }
+    let ay: i64 = ctx.b_ay[ia]
+    let by: i64 = ctx.b_ay[ib]
+    if ay != by { return ay < by }
+    let ax2: i64 = ctx.b_bx[ia]
+    let bx2: i64 = ctx.b_bx[ib]
+    if ax2 != bx2 { return ax2 < bx2 }
+    let ay2: i64 = ctx.b_by[ia]
+    let by2: i64 = ctx.b_by[ib]
+    if ay2 != by2 { return ay2 < by2 }
+    ia < ib
+}
+
+@overflow(wrap)
+fn b_b_order_sift(mut ctx: BoolCtx, n: u64, start: u64) -> i32 {
+    let pos: u64 = start
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= n { break }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n {
+            let ri: u64 = ctx.b_order[right].to_u64()
+            let bi: u64 = ctx.b_order[best].to_u64()
+            if b_edge_order_less(ctx, bi, ri) {
+                best = right
+            }
+        }
+        let pi: u64 = ctx.b_order[pos].to_u64()
+        let bi2: u64 = ctx.b_order[best].to_u64()
+        if !b_edge_order_less(ctx, pi, bi2) { break }
+        let t: u32 = ctx.b_order[pos]
+        ctx.b_order[pos] = ctx.b_order[best]
+        ctx.b_order[best] = t
+        pos = best
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn b_sort_b_edges(mut ctx: BoolCtx, n: u64) -> i32 {
+    for i in 0u64..n { ctx.b_order[i] = i.to_u32() }
+    if n < 2u64 { return 0i32 }
+    let stk_lo: [u64; 64] = [0u64; 64]
+    let stk_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    stk_lo[0] = 0u64
+    stk_hi[0] = n - 1u64
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo: u64 = stk_lo[sp]
+        let hi: u64 = stk_hi[sp]
+        if hi <= lo { continue }
+        if hi - lo <= 24u64 {
+            let a: u64 = lo + 1u64
+            while a <= hi {
+                let key: u32 = ctx.b_order[a]
+                let j: u64 = a
+                while j > lo {
+                    let prev: u32 = ctx.b_order[j - 1u64]
+                    if !b_edge_order_less(ctx, key.to_u64(), prev.to_u64()) { break }
+                    ctx.b_order[j] = prev
+                    j = j - 1u64
+                }
+                ctx.b_order[j] = key
+                a = a + 1u64
+            }
+            continue
+        }
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let a0: u32 = ctx.b_order[lo]
+        let a1: u32 = ctx.b_order[mid]
+        let a2: u32 = ctx.b_order[hi]
+        if b_edge_order_less(ctx, a1.to_u64(), a0.to_u64()) { let t: u32 = a0; a0 = a1; a1 = t }
+        if b_edge_order_less(ctx, a2.to_u64(), a1.to_u64()) {
+            let t: u32 = a1; a1 = a2; a2 = t
+            if b_edge_order_less(ctx, a1.to_u64(), a0.to_u64()) { let t2: u32 = a0; a0 = a1; a1 = t2 }
+        }
+        ctx.b_order[lo] = a0
+        ctx.b_order[mid] = a1
+        ctx.b_order[hi] = a2
+        let piv: u64 = a1.to_u64()
+        let i: u64 = lo
+        let j: u64 = hi
+        while true {
+            while b_edge_order_less(ctx, ctx.b_order[i].to_u64(), piv) { i = i + 1u64 }
+            while b_edge_order_less(ctx, piv, ctx.b_order[j].to_u64()) { j = j - 1u64 }
+            if i >= j { break }
+            let t: u32 = ctx.b_order[i]
+            ctx.b_order[i] = ctx.b_order[j]
+            ctx.b_order[j] = t
+            i = i + 1u64
+            j = j - 1u64
+        }
+        let left_len: u64 = j - lo
+        let right_len: u64 = hi - (j + 1u64)
+        if left_len > right_len {
+            if j > lo { stk_lo[sp] = lo; stk_hi[sp] = j; sp = sp + 1u64 }
+            if j + 1u64 < hi { stk_lo[sp] = j + 1u64; stk_hi[sp] = hi; sp = sp + 1u64 }
+        } else {
+            if j + 1u64 < hi { stk_lo[sp] = j + 1u64; stk_hi[sp] = hi; sp = sp + 1u64 }
+            if j > lo { stk_lo[sp] = lo; stk_hi[sp] = j; sp = sp + 1u64 }
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn b_raw_less(ctx: BoolCtx, ia: u64, ib: u64) -> bool {
+    let off_a: u64 = ctx.raw_off[ia]
+    let cnt_a: u64 = ctx.raw_cnt[ia]
+    let rot_a: u64 = ctx.raw_rot[ia]
+    let off_b: u64 = ctx.raw_off[ib]
+    let cnt_b: u64 = ctx.raw_cnt[ib]
+    let rot_b: u64 = ctx.raw_rot[ib]
+    let lim: u64 = cnt_a
+    if cnt_b < lim { lim = cnt_b }
+    for k in 0u64..lim {
+        let ka: u64 = rot_a + k
+        if ka >= cnt_a { ka = ka - cnt_a }
+        let kb: u64 = rot_b + k
+        if kb >= cnt_b { kb = kb - cnt_b }
+        let ax: i64 = ctx.raw_px[off_a + ka]
+        let ay: i64 = ctx.raw_py[off_a + ka]
+        let bx: i64 = ctx.raw_px[off_b + kb]
+        let by: i64 = ctx.raw_py[off_b + kb]
+        if ax != bx { return ax < bx }
+        if ay != by { return ay < by }
+    }
+    if cnt_a != cnt_b { return cnt_a < cnt_b }
+    let aa: I128 = I128 { lo: ctx.raw_area_lo[ia], hi: ctx.raw_area_hi[ia] }
+    let ab: I128 = I128 { lo: ctx.raw_area_lo[ib], hi: ctx.raw_area_hi[ib] }
+    i128_cmp(aa, ab) < 0i8
+}
+
+@overflow(wrap)
+@inline(always)
+fn b_raw_sift(mut ctx: BoolCtx, n: u64, start: u64) -> i32 {
+    let pos: u64 = start
+    while true {
+        let left: u64 = pos * 2u64 + 1u64
+        if left >= n { break }
+        let best: u64 = left
+        let right: u64 = left + 1u64
+        if right < n {
+            let ri: u64 = ctx.sort_idx[right].to_u64()
+            let bi: u64 = ctx.sort_idx[best].to_u64()
+            if b_raw_less(ctx, bi, ri) || (bi < ri && !b_raw_less(ctx, ri, bi)) {
+                best = right
+            }
+        }
+        let pi: u64 = ctx.sort_idx[pos].to_u64()
+        let bi2: u64 = ctx.sort_idx[best].to_u64()
+        if b_raw_less(ctx, bi2, pi) || (bi2 <= pi && !b_raw_less(ctx, pi, bi2)) { break }
+        let t: u32 = ctx.sort_idx[pos]
+        ctx.sort_idx[pos] = ctx.sort_idx[best]
+        ctx.sort_idx[best] = t
+        pos = best
+    }
+    0i32
+}
+
+@overflow(wrap)
+fn b_sort_raw(mut ctx: BoolCtx, n: u64) -> i32 {
+    for i in 0u64..n { ctx.sort_idx[i] = i.to_u32() }
+    if n < 2u64 { return 0i32 }
+    let s: u64 = (n - 2u64) >> 1u64
+    while true {
+        let rr = b_raw_sift(mut ctx, n, s)
+        if s == 0u64 { break }
+        s = s - 1u64
+    }
+    let end: u64 = n - 1u64
+    while true {
+        let top: u32 = ctx.sort_idx[0]
+        ctx.sort_idx[0] = ctx.sort_idx[end]
+        ctx.sort_idx[end] = top
+        if end == 1u64 { break }
+        let rr2 = b_raw_sift(mut ctx, end, 0u64)
+        end = end - 1u64
+    }
+    0i32
+}
+
+// === Edge / loop helpers ===
+
+@overflow(wrap)
+@inline(always)
+fn b_find_edge_start(ctx: BoolCtx, n_kept: u64, x: i64, y: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = n_kept
+    while true {
+        if lo >= hi { break }
+        let mid: u64 = (lo + hi) >> 1u64
+        let ei: u64 = ctx.b_order[mid].to_u64()
+        let ex: i64 = ctx.b_ax[ei]
+        let ey: i64 = ctx.b_ay[ei]
+        if ex < x || (ex == x && ey < y) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+fn b_min_rot(ctx: BoolCtx, off: u64, cnt: u64) -> u64 {
+    if cnt < 2u64 { return 0u64 }
+    let first: u64 = 0u64
+    let second: u64 = 1u64
+    let o: u64 = 0u64
+    while true {
+        if first >= cnt || second >= cnt || o >= cnt { break }
+        let ai: u64 = first + o
+        if ai >= cnt { ai = ai - cnt }
+        let bi: u64 = second + o
+        if bi >= cnt { bi = bi - cnt }
+        let ax: i64 = ctx.raw_px[off + ai]
+        let ay: i64 = ctx.raw_py[off + ai]
+        let bx: i64 = ctx.raw_px[off + bi]
+        let by: i64 = ctx.raw_py[off + bi]
+        if ax == bx && ay == by {
+            o = o + 1u64
+            continue
+        }
+        if ax < bx || (ax == bx && ay < by) {
+            second = second + o + 1u64
+            if second == first { second = second + 1u64 }
+        } else {
+            first = first + o + 1u64
+            if first == second { first = first + 1u64 }
+        }
+        o = 0u64
+    }
+    if first < second { return first }
+    second
+}
+
+@overflow(wrap)
+fn b_path_area_2(ctx: BoolCtx, off: u64, cnt: u64) -> I128 {
+    if cnt == 0u64 { return i128_zero() }
+    let px: i64 = ctx.raw_px[off + cnt - 1u64]
+    let py: i64 = ctx.raw_py[off + cnt - 1u64]
+    // Exact i64 fast path: |term| <= 2 * 1e6 * 1e6 = 2e12, |sum| <= 1e6 * 2e12 = 2e18 < i64::MAX.
+    let lim: i64 = 1_000_000i64
+    if cnt <= 1_000_000u64 && px >= -lim && px <= lim && py >= -lim && py <= lim {
+        let acc64: i64 = 0i64
+        let safe: bool = true
+        let sx: i64 = px
+        let sy: i64 = py
+        for k64 in 0u64..cnt {
+            let x64: i64 = ctx.raw_px[off + k64]
+            let y64: i64 = ctx.raw_py[off + k64]
+            if x64 < -lim || x64 > lim || y64 < -lim || y64 > lim {
+                safe = false
+                break
+            }
+            acc64 = acc64 + (sx * y64 - sy * x64)
+            sx = x64
+            sy = y64
+        }
+        if safe { return i128_from_i64(acc64) }
+    }
+    let acc: I128 = i128_zero()
+    for k in 0u64..cnt {
+        let x: i64 = ctx.raw_px[off + k]
+        let y: i64 = ctx.raw_py[off + k]
+        acc = i128_add(acc, i128_sub(i128_mul_i64(px, y), i128_mul_i64(py, x)))
+        px = x
+        py = y
+    }
+    acc
+}
+
+// Left/right winding counts for one candidate edge in a single pass.
+pub struct B_Wind_Pair {
+    pub l: i32,
+    pub r: i32,
+}
+
+// Shell sort (gaps n/2, /=2) of the split winding edges in `start..end_i` ascending
+// by min(w_ay[k], w_by[k]). Sorting by 2*min is identical (2x is monotone), and the
+// fused winding test relies on it for an exact `miny2 > my2` early break.
+@overflow(wrap)
+fn b_sort_w_by_miny(mut ctx: BoolCtx, start: u64, end_i: u64) -> i32 {
+    let n: u64 = end_i - start
+    if n < 2u64 { return 0i32 }
+    if end_i <= ctx.split_px.len() && end_i <= ctx.split_py.len() {
+        for ei in start..end_i {
+            let ay: i64 = ctx.w_ay[ei]
+            let by: i64 = ctx.w_by[ei]
+            ctx.split_py[ei] = if ay < by { ay } else { by }
+        }
+        let gap: u64 = n / 2u64
+        while gap > 0u64 {
+            let first: u64 = start + gap
+            for i in first..end_i {
+                let kmin: i64 = ctx.split_py[i]
+                let kax: i64 = ctx.w_ax[i]
+                let kay: i64 = ctx.w_ay[i]
+                let kbx: i64 = ctx.w_bx[i]
+                let kby: i64 = ctx.w_by[i]
+                let j: u64 = i
+                while j >= first {
+                    let p: u64 = j - gap
+                    let pmin: i64 = ctx.split_py[p]
+                    if pmin <= kmin { break }
+                    ctx.split_py[j] = pmin
+                    ctx.w_ax[j] = ctx.w_ax[p]
+                    ctx.w_ay[j] = ctx.w_ay[p]
+                    ctx.w_bx[j] = ctx.w_bx[p]
+                    ctx.w_by[j] = ctx.w_by[p]
+                    j = p
+                }
+                ctx.split_py[j] = kmin
+                ctx.w_ax[j] = kax
+                ctx.w_ay[j] = kay
+                ctx.w_bx[j] = kbx
+                ctx.w_by[j] = kby
+            }
+            gap = gap / 2u64
+        }
+        let pmax: i64 = ctx.w_ay[start]
+        if ctx.w_by[start] > pmax { pmax = ctx.w_by[start] }
+        if n >= 32u64 {
+            let n_blk: u64 = (n + 15u64) / 16u64
+            let b: u64 = 0u64
+            while b < n_blk {
+                let blk_lo: u64 = start + b * 16u64
+                let blk_hi: u64 = blk_lo + 16u64
+                if blk_hi > end_i { blk_hi = end_i }
+                let bmy: i64 = ctx.w_ay[blk_lo]
+                if ctx.w_by[blk_lo] > bmy { bmy = ctx.w_by[blk_lo] }
+                let bmx: i64 = ctx.w_ax[blk_lo]
+                if ctx.w_bx[blk_lo] > bmx { bmx = ctx.w_bx[blk_lo] }
+                for ei in (blk_lo + 1u64)..blk_hi {
+                    let ay: i64 = ctx.w_ay[ei]
+                    let by: i64 = ctx.w_by[ei]
+                    let my: i64 = if ay > by { ay } else { by }
+                    if my > bmy { bmy = my }
+                    let ax: i64 = ctx.w_ax[ei]
+                    let bx: i64 = ctx.w_bx[ei]
+                    let mx: i64 = if ax > bx { ax } else { bx }
+                    if mx > bmx { bmx = mx }
+                }
+                ctx.split_px[start + b] = bmy
+                ctx.split_px[start + n_blk + b] = bmx
+                b = b + 1u64
+            }
+        } else {
+            for ei in start..end_i {
+                let ay: i64 = ctx.w_ay[ei]
+                let by: i64 = ctx.w_by[ei]
+                let mx: i64 = if ay > by { ay } else { by }
+                if mx > pmax { pmax = mx }
+                ctx.split_px[ei] = pmax
+            }
+        }
+        return 0i32
+    }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let first: u64 = start + gap
+        for i in first..end_i {
+            let kax: i64 = ctx.w_ax[i]
+            let kay: i64 = ctx.w_ay[i]
+            let kbx: i64 = ctx.w_bx[i]
+            let kby: i64 = ctx.w_by[i]
+            let kmin: i64 = kay
+            if kby < kmin { kmin = kby }
+            let j: u64 = i
+            while j >= first {
+                let p: u64 = j - gap
+                let pmin: i64 = ctx.w_ay[p]
+                if ctx.w_by[p] < pmin { pmin = ctx.w_by[p] }
+                if pmin <= kmin { break }
+                ctx.w_ax[j] = ctx.w_ax[p]
+                ctx.w_ay[j] = ctx.w_ay[p]
+                ctx.w_bx[j] = ctx.w_bx[p]
+                ctx.w_by[j] = ctx.w_by[p]
+                j = p
+            }
+            ctx.w_ax[j] = kax
+            ctx.w_ay[j] = kay
+            ctx.w_bx[j] = kbx
+            ctx.w_by[j] = kby
+        }
+        gap = gap / 2u64
+    }
+    0i32
+}
+
+// Fetch the two winding counts for the horizontal line y = my2/2 in one pass.
+// `all_fast` means every stored winding vertex is in [-5e8, 5e8], which bounds
+// |dx|,|dy| <= 1e9, |my2-ay2| <= 2e9, |mx2-2*eax| <= 2e9, so |diff| <= 4e18 < i64::MAX
+// and the i64 path is exact (0 ULP) with no inner-loop range checks.
+@overflow(wrap)
+fn b_winding_both(
+    mx2: i64,
+    my2: i64,
+    nx: i64,
+    ny: i64,
+    ctx: BoolCtx,
+    start: u64,
+    end_i: u64,
+    all_fast: bool,
+) -> B_Wind_Pair {
+    let wl: i32 = 0i32
+    let wr: i32 = 0i32
+    let zero: I128 = i128_zero()
+    let lim: i64 = 1_000_000_000i64
+    if all_fast && mx2 >= -lim && mx2 <= lim && my2 >= -lim && my2 <= lim &&
+       nx >= -lim && nx <= lim && ny >= -lim && ny <= lim {
+        if end_i - start >= 32u64 && end_i <= ctx.split_px.len() && end_i <= ctx.split_py.len() {
+            let split_py: [i64] = ctx.split_py.view_of()
+            let lo: u64 = start
+            let hi: u64 = end_i
+            while lo < hi {
+                let mid: u64 = lo + ((hi - lo) / 2u64)
+                if 2i64 * split_py[mid] <= my2 {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            if hi == start {
+                return B_Wind_Pair { l: wl, r: wr }
+            }
+            let n_blk: u64 = (end_i - start + 15u64) / 16u64
+            let last_blk: u64 = (hi - 1u64 - start) / 16u64
+            let b_rem: u64 = last_blk + 1u64
+            let blk_max: [i64] = ctx.split_px.view_of()
+            let w_ax: [i64] = ctx.w_ax.view_of()
+            let w_ay: [i64] = ctx.w_ay.view_of()
+            let w_bx: [i64] = ctx.w_bx.view_of()
+            let w_by: [i64] = ctx.w_by.view_of()
+            while b_rem > 0u64 {
+                b_rem = b_rem - 1u64
+                if 2i64 * blk_max[start + b_rem] < my2 || 2i64 * blk_max[start + n_blk + b_rem] < mx2 {
+                    continue
+                }
+                let blk_lo: u64 = start + b_rem * 16u64
+                let blk_hi: u64 = blk_lo + 16u64
+                if blk_hi > hi { blk_hi = hi }
+                for k in blk_lo..blk_hi {
+                    let eay: i64 = w_ay[k]
+                    let eby: i64 = w_by[k]
+                    let ay2: i64 = 2i64 * eay
+                    let by2: i64 = 2i64 * eby
+                    let maxy2: i64 = if ay2 > by2 { ay2 } else { by2 }
+                    if maxy2 < my2 { continue }
+                    let eax: i64 = w_ax[k]
+                    let ebx: i64 = w_bx[k]
+                    let maxx: i64 = if eax > ebx { eax } else { ebx }
+                    if 2i64 * maxx < mx2 { continue }
+                    let a_bl: bool = ay2 < my2 || (ay2 == my2 && ny >= 0i64)
+                    let b_bl: bool = by2 < my2 || (by2 == my2 && ny >= 0i64)
+                    let a_br: bool = ay2 < my2 || (ay2 == my2 && ny <= 0i64)
+                    let b_br: bool = by2 < my2 || (by2 == my2 && ny <= 0i64)
+                    let dl: bool = a_bl != b_bl
+                    let dr: bool = a_br != b_br
+                    if !dl && !dr { continue }
+                    let dx: i64 = ebx - eax
+                    let dy: i64 = eby - eay
+                    let c64: i64 = dx * (my2 - ay2) - dy * (mx2 - 2i64 * eax)
+                    let sgn_l: i32 = 0i32
+                    let sgn_r: i32 = 0i32
+                    if c64 != 0i64 {
+                        let s: i32 = if c64 > 0i64 { 1i32 } else { -1i32 }
+                        sgn_l = s
+                        sgn_r = s
+                    } else {
+                        let cn64: i64 = dx * ny - dy * nx
+                        let s: i32 = if cn64 > 0i64 { 1i32 } else if cn64 < 0i64 { -1i32 } else { 0i32 }
+                        sgn_l = s
+                        sgn_r = -s
+                    }
+                    if dl {
+                        if a_bl && sgn_l > 0i32 { wl = wl + 1i32 }
+                        if b_bl && sgn_l < 0i32 { wl = wl - 1i32 }
+                    }
+                    if dr {
+                        if a_br && sgn_r > 0i32 { wr = wr + 1i32 }
+                        if b_br && sgn_r < 0i32 { wr = wr - 1i32 }
+                    }
+                }
+            }
+            return B_Wind_Pair { l: wl, r: wr }
+        }
+        if end_i > start + 1u64 && end_i <= ctx.split_px.len() && end_i <= ctx.split_py.len() {
+            let split_py: [i64] = ctx.split_py.view_of()
+            let split_px: [i64] = ctx.split_px.view_of()
+            let w_ax: [i64] = ctx.w_ax.view_of()
+            let w_ay: [i64] = ctx.w_ay.view_of()
+            let w_bx: [i64] = ctx.w_bx.view_of()
+            let w_by: [i64] = ctx.w_by.view_of()
+            let lo: u64 = start
+            let hi: u64 = end_i
+            while lo < hi {
+                let mid: u64 = lo + ((hi - lo) / 2u64)
+                if 2i64 * split_py[mid] <= my2 {
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            let k: u64 = hi
+            while k > start {
+                k = k - 1u64
+                if 2i64 * split_px[k] < my2 { break }
+                let eay: i64 = w_ay[k]
+                let eby: i64 = w_by[k]
+                let ay2: i64 = 2i64 * eay
+                let by2: i64 = 2i64 * eby
+                let maxy2: i64 = if ay2 > by2 { ay2 } else { by2 }
+                if maxy2 < my2 { continue }
+                let eax: i64 = w_ax[k]
+                let ebx: i64 = w_bx[k]
+                let maxx: i64 = if eax > ebx { eax } else { ebx }
+                if 2i64 * maxx < mx2 { continue }
+                let a_bl: bool = ay2 < my2 || (ay2 == my2 && ny >= 0i64)
+                let b_bl: bool = by2 < my2 || (by2 == my2 && ny >= 0i64)
+                let a_br: bool = ay2 < my2 || (ay2 == my2 && ny <= 0i64)
+                let b_br: bool = by2 < my2 || (by2 == my2 && ny <= 0i64)
+                let dl: bool = a_bl != b_bl
+                let dr: bool = a_br != b_br
+                if !dl && !dr { continue }
+                let dx: i64 = ebx - eax
+                let dy: i64 = eby - eay
+                let c64: i64 = dx * (my2 - ay2) - dy * (mx2 - 2i64 * eax)
+                let sgn_l: i32 = 0i32
+                let sgn_r: i32 = 0i32
+                if c64 != 0i64 {
+                    let s: i32 = if c64 > 0i64 { 1i32 } else { -1i32 }
+                    sgn_l = s
+                    sgn_r = s
+                } else {
+                    let cn64: i64 = dx * ny - dy * nx
+                    let s: i32 = if cn64 > 0i64 { 1i32 } else if cn64 < 0i64 { -1i32 } else { 0i32 }
+                    sgn_l = s
+                    sgn_r = -s
+                }
+                if dl {
+                    if a_bl && sgn_l > 0i32 { wl = wl + 1i32 }
+                    if b_bl && sgn_l < 0i32 { wl = wl - 1i32 }
+                }
+                if dr {
+                    if a_br && sgn_r > 0i32 { wr = wr + 1i32 }
+                    if b_br && sgn_r < 0i32 { wr = wr - 1i32 }
+                }
+            }
+            return B_Wind_Pair { l: wl, r: wr }
+        }
+        let w_ax: [i64] = ctx.w_ax.view_of()
+        let w_ay: [i64] = ctx.w_ay.view_of()
+        let w_bx: [i64] = ctx.w_bx.view_of()
+        let w_by: [i64] = ctx.w_by.view_of()
+        for ei in start..end_i {
+            let eax: i64 = w_ax[ei]
+            let eay: i64 = w_ay[ei]
+            let ebx: i64 = w_bx[ei]
+            let eby: i64 = w_by[ei]
+            let ay2: i64 = 2i64 * eay
+            let by2: i64 = 2i64 * eby
+            let miny2: i64 = ay2
+            let maxy2: i64 = by2
+            if by2 < ay2 {
+                miny2 = by2
+                maxy2 = ay2
+            }
+            if miny2 > my2 { break }
+            if maxy2 < my2 { continue }
+            let a_bl: bool = ay2 < my2 || (ay2 == my2 && ny >= 0i64)
+            let b_bl: bool = by2 < my2 || (by2 == my2 && ny >= 0i64)
+            let a_br: bool = ay2 < my2 || (ay2 == my2 && ny <= 0i64)
+            let b_br: bool = by2 < my2 || (by2 == my2 && ny <= 0i64)
+            let diff_l: bool = a_bl != b_bl
+            let diff_r: bool = a_br != b_br
+            if !diff_l && !diff_r { continue }
+            let dx: i64 = ebx - eax
+            let dy: i64 = eby - eay
+            let c64: i64 = dx * (my2 - ay2) - dy * (mx2 - 2i64 * eax)
+            let sgn_l: i32 = 0i32
+            let sgn_r: i32 = 0i32
+            if c64 != 0i64 {
+                if c64 > 0i64 {
+                    sgn_l = 1i32
+                } else {
+                    sgn_l = -1i32
+                }
+                sgn_r = sgn_l
+            } else {
+                let cn64: i64 = dx * ny - dy * nx
+                if cn64 > 0i64 {
+                    sgn_l = 1i32
+                    sgn_r = -1i32
+                }
+                if cn64 < 0i64 {
+                    sgn_l = -1i32
+                    sgn_r = 1i32
+                }
+            }
+            if diff_l {
+                if a_bl && sgn_l > 0i32 { wl = wl + 1i32 }
+                if b_bl && sgn_l < 0i32 { wl = wl - 1i32 }
+            }
+            if diff_r {
+                if a_br && sgn_r > 0i32 { wr = wr + 1i32 }
+                if b_br && sgn_r < 0i32 { wr = wr - 1i32 }
+            }
+        }
+        return B_Wind_Pair { l: wl, r: wr }
+    }
+    let w_ax: [i64] = ctx.w_ax.view_of()
+    let w_ay: [i64] = ctx.w_ay.view_of()
+    let w_bx: [i64] = ctx.w_bx.view_of()
+    let w_by: [i64] = ctx.w_by.view_of()
+    for ei in start..end_i {
+        let eax: i64 = w_ax[ei]
+        let eay: i64 = w_ay[ei]
+        let ebx: i64 = w_bx[ei]
+        let eby: i64 = w_by[ei]
+        let ay2: i64 = 2i64 * eay
+        let by2: i64 = 2i64 * eby
+        let miny2: i64 = ay2
+        let maxy2: i64 = by2
+        if by2 < ay2 {
+            miny2 = by2
+            maxy2 = ay2
+        }
+        if miny2 > my2 { break }
+        if maxy2 < my2 { continue }
+        let a_bl: bool = ay2 < my2 || (ay2 == my2 && ny >= 0i64)
+        let b_bl: bool = by2 < my2 || (by2 == my2 && ny >= 0i64)
+        let a_br: bool = ay2 < my2 || (ay2 == my2 && ny <= 0i64)
+        let b_br: bool = by2 < my2 || (by2 == my2 && ny <= 0i64)
+        let diff_l: bool = a_bl != b_bl
+        let diff_r: bool = a_br != b_br
+        if !diff_l && !diff_r { continue }
+        let dx: i64 = ebx - eax
+        let dy: i64 = eby - eay
+        let dy_m: i64 = my2 - ay2
+        let dx_m: i64 = mx2 - 2i64 * eax
+        let c: I128 = i128_sub(i128_mul_i64(dx, dy_m), i128_mul_i64(dy, dx_m))
+        let sgn_l: i32 = 0i32
+        let sgn_r: i32 = 0i32
+        if c.lo == 0u64 && c.hi == 0i64 {
+            let cn: I128 = i128_sub(i128_mul_i64(dx, ny), i128_mul_i64(dy, nx))
+            let sn: i8 = i128_cmp(cn, zero)
+            if sn > 0i8 {
+                sgn_l = 1i32
+                sgn_r = -1i32
+            }
+            if sn < 0i8 {
+                sgn_l = -1i32
+                sgn_r = 1i32
+            }
+        } else {
+            let sc: i8 = i128_cmp(c, zero)
+            if sc > 0i8 {
+                sgn_l = 1i32
+            } else {
+                sgn_l = -1i32
+            }
+            sgn_r = sgn_l
+        }
+        if diff_l {
+            if a_bl && sgn_l > 0i32 { wl = wl + 1i32 }
+            if b_bl && sgn_l < 0i32 { wl = wl - 1i32 }
+        }
+        if diff_r {
+            if a_br && sgn_r > 0i32 { wr = wr + 1i32 }
+            if b_br && sgn_r < 0i32 { wr = wr - 1i32 }
+        }
+    }
+    B_Wind_Pair { l: wl, r: wr }
+}
+
+// === Main evaluation ===
+
+@overflow(wrap)
+fn m3_boolean_eval_prefix(mut ctx: BoolCtx, n_sp: u64, n_spts: u64) -> i32 {
+    ctx.out_n_points = 0u64
+    ctx.out_n_paths = 0u64
+    ctx.out_error = 0i32
+    if ctx.operation < 1i32 || ctx.operation > 4i32 || ctx.fill_rule < 0i32 || ctx.fill_rule > 3i32 {
+        ctx.out_error = 1i32
+        return 1i32
+    }
+    let cap_sp: u64 = ctx.subj_offset.len()
+    let n_cp: u64 = ctx.clip_offset.len()
+    let cap_spts: u64 = ctx.subj_px.len()
+    let n_cpts: u64 = ctx.clip_px.len()
+    if ctx.subj_count.len() != cap_sp || ctx.subj_py.len() != cap_spts ||
+       ctx.clip_count.len() != n_cp || ctx.clip_py.len() != n_cpts ||
+       n_sp > cap_sp || n_spts > cap_spts {
+        ctx.out_error = 1i32
+        return 1i32
+    }
+    if n_sp == 0u64 && n_cp == 0u64 { return 0i32 }
+    if ctx.operation == 1i32 && (n_sp == 0u64 || n_cp == 0u64) { return 0i32 }
+    if ctx.operation == 3i32 && n_sp == 0u64 { return 0i32 }
+
+    let max_segs: u64 = ctx.seg_ax.len()
+    if ctx.seg_ay.len() < max_segs || ctx.seg_bx.len() < max_segs ||
+       ctx.seg_by.len() < max_segs || ctx.seg_min_x.len() < max_segs ||
+       ctx.seg_max_x.len() < max_segs || ctx.seg_min_y.len() < max_segs ||
+       ctx.seg_max_y.len() < max_segs || ctx.seg_order.len() < max_segs ||
+       ctx.split_head.len() < max_segs + 1u64 || ctx.split_cnt.len() < max_segs {
+        ctx.out_error = 3i32
+        return 3i32
+    }
+    let max_splits_chk: u64 = ctx.split_seg.len()
+    if ctx.split_t.len() < max_splits_chk || ctx.split_px.len() < max_splits_chk ||
+       ctx.split_py.len() < max_splits_chk || ctx.split_order.len() < max_splits_chk {
+        ctx.out_error = 3i32
+        return 3i32
+    }
+    let max_w_chk: u64 = ctx.w_ax.len()
+    let max_b_chk: u64 = ctx.b_ax.len()
+    if ctx.w_ay.len() < max_w_chk || ctx.w_bx.len() < max_w_chk || ctx.w_by.len() < max_w_chk ||
+       ctx.b_ay.len() < max_b_chk || ctx.b_bx.len() < max_b_chk || ctx.b_by.len() < max_b_chk ||
+       ctx.b_used.len() < max_b_chk || ctx.b_order.len() < max_b_chk ||
+       ctx.loop_px.len() < max_b_chk || ctx.loop_py.len() < max_b_chk ||
+       ctx.clean_px.len() < max_b_chk || ctx.clean_py.len() < max_b_chk ||
+       ctx.active_px.len() < max_b_chk || ctx.active_py.len() < max_b_chk {
+        ctx.out_error = 3i32
+        return 3i32
+    }
+    let max_rp_chk: u64 = ctx.raw_px.len()
+    let max_rpath_chk: u64 = ctx.raw_off.len()
+    if ctx.raw_py.len() < max_rp_chk || ctx.out_px.len() < max_rp_chk || ctx.out_py.len() < max_rp_chk ||
+       ctx.raw_cnt.len() < max_rpath_chk || ctx.raw_area_lo.len() < max_rpath_chk ||
+       ctx.raw_area_hi.len() < max_rpath_chk || ctx.raw_rot.len() < max_rpath_chk ||
+       ctx.sort_idx.len() < max_rpath_chk || ctx.out_offset.len() < max_rpath_chk ||
+       ctx.out_count.len() < max_rpath_chk {
+        ctx.out_error = 3i32
+        return 3i32
+    }
+
+    let lim: i64 = 1_000_000_000_000i64
+    let n_segs: u64 = 0u64
+    for pi in 0u64..n_sp {
+        let off: u64 = ctx.subj_offset[pi]
+        let cnt: u64 = ctx.subj_count[pi]
+        if off > n_spts || cnt > n_spts - off {
+            ctx.out_error = 1i32
+            return 1i32
+        }
+        if cnt < 3u64 { continue }
+        let cx: i64 = ctx.subj_px[off]
+        let cy: i64 = ctx.subj_py[off]
+        for k in 0u64..cnt {
+            let nx: i64 = ctx.subj_px[off]
+            let ny: i64 = ctx.subj_py[off]
+            if k + 1u64 < cnt {
+                nx = ctx.subj_px[off + k + 1u64]
+                ny = ctx.subj_py[off + k + 1u64]
+            }
+            if cx < -lim || cx > lim || cy < -lim || cy > lim || nx < -lim || nx > lim || ny < -lim || ny > lim {
+                ctx.out_error = 4i32
+                return 4i32
+            }
+            if cx != nx || cy != ny {
+                if n_segs >= max_segs {
+                    ctx.out_error = 3i32
+                    return 3i32
+                }
+                let mnx: i64 = cx
+                let mxx: i64 = nx
+                if nx < cx {
+                    mnx = nx
+                    mxx = cx
+                }
+                let mny: i64 = cy
+                let mxy: i64 = ny
+                if ny < cy {
+                    mny = ny
+                    mxy = cy
+                }
+                ctx.seg_ax[n_segs] = cx
+                ctx.seg_ay[n_segs] = cy
+                ctx.seg_bx[n_segs] = nx
+                ctx.seg_by[n_segs] = ny
+                ctx.seg_min_x[n_segs] = mnx
+                ctx.seg_max_x[n_segs] = mxx
+                ctx.seg_min_y[n_segs] = mny
+                ctx.seg_max_y[n_segs] = mxy
+                n_segs = n_segs + 1u64
+            }
+            cx = nx
+            cy = ny
+        }
+    }
+    let subj_segs: u64 = n_segs
+    for pi in 0u64..n_cp {
+        let off: u64 = ctx.clip_offset[pi]
+        let cnt: u64 = ctx.clip_count[pi]
+        if off > n_cpts || cnt > n_cpts - off {
+            ctx.out_error = 1i32
+            return 1i32
+        }
+        if cnt < 3u64 { continue }
+        let cx: i64 = ctx.clip_px[off]
+        let cy: i64 = ctx.clip_py[off]
+        for k in 0u64..cnt {
+            let nx: i64 = ctx.clip_px[off]
+            let ny: i64 = ctx.clip_py[off]
+            if k + 1u64 < cnt {
+                nx = ctx.clip_px[off + k + 1u64]
+                ny = ctx.clip_py[off + k + 1u64]
+            }
+            if cx < -lim || cx > lim || cy < -lim || cy > lim || nx < -lim || nx > lim || ny < -lim || ny > lim {
+                ctx.out_error = 4i32
+                return 4i32
+            }
+            if cx != nx || cy != ny {
+                if n_segs >= max_segs {
+                    ctx.out_error = 3i32
+                    return 3i32
+                }
+                let mnx: i64 = cx
+                let mxx: i64 = nx
+                if nx < cx {
+                    mnx = nx
+                    mxx = cx
+                }
+                let mny: i64 = cy
+                let mxy: i64 = ny
+                if ny < cy {
+                    mny = ny
+                    mxy = cy
+                }
+                ctx.seg_ax[n_segs] = cx
+                ctx.seg_ay[n_segs] = cy
+                ctx.seg_bx[n_segs] = nx
+                ctx.seg_by[n_segs] = ny
+                ctx.seg_min_x[n_segs] = mnx
+                ctx.seg_max_x[n_segs] = mxx
+                ctx.seg_min_y[n_segs] = mny
+                ctx.seg_max_y[n_segs] = mxy
+                n_segs = n_segs + 1u64
+            }
+            cx = nx
+            cy = ny
+        }
+    }
+    if n_segs == 0u64 { return 0i32 }
+
+    let sr0 = b_sort_segs(mut ctx, n_segs)
+    let max_splits: u64 = ctx.split_seg.len()
+    let n_splits: u64 = 0u64
+    let zero: I128 = i128_zero()
+
+    // Every (non-degenerate) segment emits at least one candidate edge below, so this
+    // capacity failure is only reported earlier. b_ax/b_ay/b_bx are free until then and
+    // hold min_x/min_y/max_y in sweep order.
+    if n_segs > max_b_chk {
+        ctx.out_error = 3i32
+        return 3i32
+    }
+    for oi in 0u64..n_segs {
+        let si: u64 = ctx.seg_order[oi].to_u64()
+        ctx.b_ax[oi] = ctx.seg_min_x[si]
+        ctx.b_ay[oi] = ctx.seg_min_y[si]
+        ctx.b_bx[oi] = ctx.seg_max_y[si]
+    }
+
+    for oi in 0u64..n_segs {
+        let i: u64 = ctx.seg_order[oi].to_u64()
+        let a_ax: i64 = ctx.seg_ax[i]
+        let a_ay: i64 = ctx.seg_ay[i]
+        let a_bx: i64 = ctx.seg_bx[i]
+        let a_by: i64 = ctx.seg_by[i]
+        let a_max_x: i64 = ctx.seg_max_x[i]
+        let a_min_y: i64 = ctx.seg_min_y[i]
+        let a_max_y: i64 = ctx.seg_max_y[i]
+        let dax: i64 = a_bx - a_ax
+        let day: i64 = a_by - a_ay
+        // Largest na64 with |dax|*na64 and |day|*na64 <= 4e18 (OR bounds the max).
+        let adax: i64 = if dax < 0i64 { 0i64 - dax } else { dax }
+        let aday: i64 = if day < 0i64 { 0i64 - day } else { day }
+        let na_cap: i64 = 4_000_000_000_000_000_000i64 / (adax | aday)
+        for oj in (oi + 1u64)..n_segs {
+            if ctx.b_ax[oj] > a_max_x { break }
+            if ctx.b_bx[oj] < a_min_y || ctx.b_ay[oj] > a_max_y { continue }
+            let j: u64 = ctx.seg_order[oj].to_u64()
+            let b_ax: i64 = ctx.seg_ax[j]
+            let b_ay: i64 = ctx.seg_ay[j]
+            let b_bx: i64 = ctx.seg_bx[j]
+            let b_by: i64 = ctx.seg_by[j]
+            let dbx: i64 = b_bx - b_ax
+            let dby: i64 = b_by - b_ay
+            let rx: i64 = b_ax - a_ax
+            let ry: i64 = b_ay - a_ay
+            // Exact i64 fast path (all deltas within +-2e9): every product <= 4e18 and
+            // every difference <= 8e18 < i64::MAX, so nothing can overflow.
+            let lim: i64 = 2_000_000_000i64
+            if dax >= -lim && dax <= lim && day >= -lim && day <= lim &&
+               dbx >= -lim && dbx <= lim && dby >= -lim && dby <= lim &&
+               rx >= -lim && rx <= lim && ry >= -lim && ry <= lim {
+                let den64: i64 = dax * dby - day * dbx
+                if den64 != 0i64 {
+                    let na64: i64 = rx * dby - ry * dbx
+                    let neg64: bool = den64 < 0i64
+                    if neg64 {
+                        if na64 > 0i64 || na64 < den64 { continue }
+                        den64 = 0i64 - den64
+                        na64 = 0i64 - na64
+                    } else {
+                        if na64 < 0i64 || na64 > den64 { continue }
+                    }
+                    let nb64: i64 = rx * day - ry * dax
+                    if neg64 { nb64 = 0i64 - nb64 }
+                    if nb64 < 0i64 || nb64 > den64 { continue }
+                    let sa64: bool = na64 != 0i64 && na64 != den64
+                    let sb64: bool = nb64 != 0i64 && nb64 != den64
+                    if !sa64 && !sb64 { continue }
+                    let px64: i64 = 0i64
+                    let py64: i64 = 0i64
+                    if na64 <= na_cap && den64 <= 4_000_000_000_000_000_000i64 {
+                        // |delta*na64| <= 4e18 by na_cap and |rem*2| < 2*den64 <= 8e18: no overflow.
+                        let ox_n: i64 = dax * na64
+                        let qx: i64 = ox_n / den64
+                        let r_x: i64 = ox_n - qx * den64
+                        px64 = a_ax + qx
+                        if r_x < 0i64 {
+                            if (0i64 - (r_x * 2i64)) > den64 { px64 = px64 - 1i64 }
+                        } else if (r_x * 2i64) >= den64 {
+                            px64 = px64 + 1i64
+                        }
+                        let oy_n: i64 = day * na64
+                        let qy: i64 = oy_n / den64
+                        let r_y: i64 = oy_n - qy * den64
+                        py64 = a_ay + qy
+                        if r_y < 0i64 {
+                            if (0i64 - (r_y * 2i64)) > den64 { py64 = py64 - 1i64 }
+                        } else if (r_y * 2i64) >= den64 {
+                            py64 = py64 + 1i64
+                        }
+                    } else {
+                        let na_i: I128 = i128_from_i64(na64)
+                        let den_i: I128 = i128_from_i64(den64)
+                        px64 = b_round_coord(a_ax, dax, na_i, den_i)
+                        py64 = b_round_coord(a_ay, day, na_i, den_i)
+                    }
+                    let den_f64: f64 = den64.to_f64()
+                    if sa64 {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = i.to_u32()
+                        ctx.split_t[n_splits] = na64.to_f64() / den_f64
+                        ctx.split_px[n_splits] = px64
+                        ctx.split_py[n_splits] = py64
+                        n_splits = n_splits + 1u64
+                    }
+                    if sb64 {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = j.to_u32()
+                        ctx.split_t[n_splits] = nb64.to_f64() / den_f64
+                        ctx.split_px[n_splits] = px64
+                        ctx.split_py[n_splits] = py64
+                        n_splits = n_splits + 1u64
+                    }
+                    continue
+                }
+                // Parallel but not collinear: nothing to split.
+                if dax * ry != day * rx { continue }
+            }
+            let denom: I128 = i128_sub(i128_mul_i64(dax, dby), i128_mul_i64(day, dbx))
+            if denom.lo == 0u64 && denom.hi == 0i64 {
+                let coll: I128 = i128_sub(i128_mul_i64(dax, ry), i128_mul_i64(day, rx))
+                if coll.lo == 0u64 && coll.hi == 0i64 {
+                    // Collinear split: test each endpoint on the other segment interior.
+                    let len2a: f64 = dax.to_f64() * dax.to_f64() + day.to_f64() * day.to_f64()
+                    if !(b_ax == a_ax && b_ay == a_ay) && !(b_ax == a_bx && b_ay == a_by) &&
+                       b_ax >= ctx.seg_min_x[i] && b_ax <= a_max_x && b_ay >= a_min_y && b_ay <= a_max_y {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = i.to_u32()
+                        ctx.split_t[n_splits] = ((b_ax - a_ax).to_f64() * dax.to_f64() + (b_ay - a_ay).to_f64() * day.to_f64()) / len2a
+                        ctx.split_px[n_splits] = b_ax
+                        ctx.split_py[n_splits] = b_ay
+                        n_splits = n_splits + 1u64
+                    }
+                    if !(b_bx == a_ax && b_by == a_ay) && !(b_bx == a_bx && b_by == a_by) &&
+                       b_bx >= ctx.seg_min_x[i] && b_bx <= a_max_x && b_by >= a_min_y && b_by <= a_max_y {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = i.to_u32()
+                        ctx.split_t[n_splits] = ((b_bx - a_ax).to_f64() * dax.to_f64() + (b_by - a_ay).to_f64() * day.to_f64()) / len2a
+                        ctx.split_px[n_splits] = b_bx
+                        ctx.split_py[n_splits] = b_by
+                        n_splits = n_splits + 1u64
+                    }
+                    let len2b: f64 = dbx.to_f64() * dbx.to_f64() + dby.to_f64() * dby.to_f64()
+                    if !(a_ax == b_ax && a_ay == b_ay) && !(a_ax == b_bx && a_ay == b_by) &&
+                       a_ax >= ctx.seg_min_x[j] && a_ax <= ctx.seg_max_x[j] && a_ay >= ctx.seg_min_y[j] && a_ay <= ctx.seg_max_y[j] {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = j.to_u32()
+                        ctx.split_t[n_splits] = ((a_ax - b_ax).to_f64() * dbx.to_f64() + (a_ay - b_ay).to_f64() * dby.to_f64()) / len2b
+                        ctx.split_px[n_splits] = a_ax
+                        ctx.split_py[n_splits] = a_ay
+                        n_splits = n_splits + 1u64
+                    }
+                    if !(a_bx == b_ax && a_by == b_ay) && !(a_bx == b_bx && a_by == b_by) &&
+                       a_bx >= ctx.seg_min_x[j] && a_bx <= ctx.seg_max_x[j] && a_by >= ctx.seg_min_y[j] && a_by <= ctx.seg_max_y[j] {
+                        if n_splits >= max_splits {
+                            ctx.out_error = 3i32
+                            return 3i32
+                        }
+                        ctx.split_seg[n_splits] = j.to_u32()
+                        ctx.split_t[n_splits] = ((a_bx - b_ax).to_f64() * dbx.to_f64() + (a_by - b_ay).to_f64() * dby.to_f64()) / len2b
+                        ctx.split_px[n_splits] = a_bx
+                        ctx.split_py[n_splits] = a_by
+                        n_splits = n_splits + 1u64
+                    }
+                }
+                continue
+            }
+            let num_a: I128 = i128_sub(i128_mul_i64(rx, dby), i128_mul_i64(ry, dbx))
+            let num_b: I128 = i128_sub(i128_mul_i64(rx, day), i128_mul_i64(ry, dax))
+            if denom.hi < 0i64 {
+                denom = i128_neg(denom)
+                num_a = i128_neg(num_a)
+                num_b = i128_neg(num_b)
+            }
+            if i128_cmp(num_a, zero) < 0i8 || i128_cmp(num_a, denom) > 0i8 ||
+               i128_cmp(num_b, zero) < 0i8 || i128_cmp(num_b, denom) > 0i8 {
+                continue
+            }
+            let sa: bool = !(num_a.lo == 0u64 && num_a.hi == 0i64) && i128_cmp(num_a, denom) != 0i8
+            let sb: bool = !(num_b.lo == 0u64 && num_b.hi == 0i64) && i128_cmp(num_b, denom) != 0i8
+            if !sa && !sb { continue }
+            let px: i64 = b_round_coord(a_ax, dax, num_a, denom)
+            let py: i64 = b_round_coord(a_ay, day, num_a, denom)
+            let den_f: f64 = b_i128_to_f64(denom)
+            if sa {
+                if n_splits >= max_splits {
+                    ctx.out_error = 3i32
+                    return 3i32
+                }
+                ctx.split_seg[n_splits] = i.to_u32()
+                ctx.split_t[n_splits] = b_i128_to_f64(num_a) / den_f
+                ctx.split_px[n_splits] = px
+                ctx.split_py[n_splits] = py
+                n_splits = n_splits + 1u64
+            }
+            if sb {
+                if n_splits >= max_splits {
+                    ctx.out_error = 3i32
+                    return 3i32
+                }
+                ctx.split_seg[n_splits] = j.to_u32()
+                ctx.split_t[n_splits] = b_i128_to_f64(num_b) / den_f
+                ctx.split_px[n_splits] = px
+                ctx.split_py[n_splits] = py
+                n_splits = n_splits + 1u64
+            }
+        }
+    }
+
+    // Group split points by segment via counting/CSR.
+    ctx.split_head[n_segs] = 0u32
+    for i in 0u64..n_segs {
+        ctx.split_head[i] = 0u32
+        ctx.split_cnt[i] = 0u32
+    }
+    for k in 0u64..n_splits {
+        let si: u64 = ctx.split_seg[k].to_u64()
+        ctx.split_head[si + 1u64] = ctx.split_head[si + 1u64] + 1u32
+    }
+    for i in 0u64..n_segs {
+        ctx.split_head[i + 1u64] = ctx.split_head[i + 1u64] + ctx.split_head[i]
+    }
+    for k in 0u64..n_splits {
+        let si: u64 = ctx.split_seg[k].to_u64()
+        let pos: u64 = (ctx.split_head[si] + ctx.split_cnt[si]).to_u64()
+        ctx.split_order[pos] = k.to_u32()
+        ctx.split_cnt[si] = ctx.split_cnt[si] + 1u32
+    }
+
+    // Build split winding edges + canonical undirected candidate edges.
+    let max_w: u64 = ctx.w_ax.len()
+    let max_b: u64 = ctx.b_ax.len()
+    let n_w: u64 = 0u64
+    let n_b: u64 = 0u64
+    let subj_w_end: u64 = 0u64
+    // Set false as soon as any stored winding vertex leaves [-5e8, 5e8]; the fused
+    // winding test then falls back to the exact I128 path.
+    let w_all_fast: bool = true
+
+    for i in 0u64..n_segs {
+        let h0: u64 = ctx.split_head[i].to_u64()
+        let scnt: u64 = ctx.split_cnt[i].to_u64()
+        // Insertion sort split indices for this segment by split_t.
+        if scnt > 1u64 {
+            for a in 1u64..scnt {
+                let key: u32 = ctx.split_order[h0 + a]
+                let kt: f64 = ctx.split_t[key.to_u64()]
+                let j: u64 = a
+                while true {
+                    if j == 0u64 { break }
+                    let prev: u32 = ctx.split_order[h0 + j - 1u64]
+                    if ctx.split_t[prev.to_u64()] <= kt { break }
+                    ctx.split_order[h0 + j] = prev
+                    j = j - 1u64
+                }
+                ctx.split_order[h0 + j] = key
+            }
+        }
+        let px: i64 = ctx.seg_ax[i]
+        let py: i64 = ctx.seg_ay[i]
+        for step in 0u64..(scnt + 1u64) {
+            let qx: i64 = ctx.seg_bx[i]
+            let qy: i64 = ctx.seg_by[i]
+            if step < scnt {
+                let sp: u64 = ctx.split_order[h0 + step].to_u64()
+                qx = ctx.split_px[sp]
+                qy = ctx.split_py[sp]
+            }
+            if px != qx || py != qy {
+                // Horizontal winding edges are always skipped by the crossing test, so
+                // never store them (keeps the arrays sorted-by-min-y ready).
+                if py != qy {
+                    if n_w >= max_w {
+                        ctx.out_error = 3i32
+                        return 3i32
+                    }
+                    ctx.w_ax[n_w] = px
+                    ctx.w_ay[n_w] = py
+                    ctx.w_bx[n_w] = qx
+                    ctx.w_by[n_w] = qy
+                    n_w = n_w + 1u64
+                    if w_all_fast {
+                        let wlim: i64 = 500_000_000i64
+                        if px < -wlim || px > wlim || py < -wlim || py > wlim ||
+                           qx < -wlim || qx > wlim || qy < -wlim || qy > wlim {
+                            w_all_fast = false
+                        }
+                    }
+                }
+                if n_b >= max_b {
+                    ctx.out_error = 3i32
+                    return 3i32
+                }
+                if px < qx || (px == qx && py < qy) {
+                    ctx.b_ax[n_b] = px
+                    ctx.b_ay[n_b] = py
+                    ctx.b_bx[n_b] = qx
+                    ctx.b_by[n_b] = qy
+                } else {
+                    ctx.b_ax[n_b] = qx
+                    ctx.b_ay[n_b] = qy
+                    ctx.b_bx[n_b] = px
+                    ctx.b_by[n_b] = py
+                }
+                n_b = n_b + 1u64
+            }
+            px = qx
+            py = qy
+        }
+        if i + 1u64 == subj_segs { subj_w_end = n_w }
+    }
+    if n_b == 0u64 { return 0i32 }
+
+    // Sort the winding edges by min-y (subject and clip halves separately) so the
+    // fused winding test can break out exactly as soon as miny2 > my2.
+    let sw1 = b_sort_w_by_miny(mut ctx, 0u64, subj_w_end)
+    let sw2 = b_sort_w_by_miny(mut ctx, subj_w_end, n_w)
+
+    // Sort canonical undirected edges and deduplicate adjacent identical entries.
+    let sr1 = b_sort_b_edges(mut ctx, n_b)
+    let n_kept: u64 = 0u64
+    for oi in 0u64..n_b {
+        let ei: u64 = ctx.b_order[oi].to_u64()
+        let ax: i64 = ctx.b_ax[ei]
+        let ay: i64 = ctx.b_ay[ei]
+        let bx: i64 = ctx.b_bx[ei]
+        let by: i64 = ctx.b_by[ei]
+        if oi > 0u64 {
+            let pe: u64 = ctx.b_order[oi - 1u64].to_u64()
+            if ax == ctx.b_ax[pe] && ay == ctx.b_ay[pe] && bx == ctx.b_bx[pe] && by == ctx.b_by[pe] {
+                continue
+            }
+        }
+        let mx2: i64 = ax + bx
+        let my2: i64 = ay + by
+        let nx: i64 = ay - by
+        let ny: i64 = bx - ax
+        let ws: B_Wind_Pair = b_winding_both(mx2, my2, nx, ny, ctx, 0u64, subj_w_end, w_all_fast)
+        let in_s_l: bool = b_fill_inside(ws.l, ctx.fill_rule)
+        let in_s_r: bool = b_fill_inside(ws.r, ctx.fill_rule)
+        let op: i32 = ctx.operation
+        if (op == 1i32 || op == 3i32) && !in_s_l && !in_s_r { continue }
+        if op == 2i32 && in_s_l && in_s_r { continue }
+        let wc: B_Wind_Pair = b_winding_both(mx2, my2, nx, ny, ctx, subj_w_end, n_w, w_all_fast)
+        let in_l: bool = b_eval_op(in_s_l, b_fill_inside(wc.l, ctx.fill_rule), op)
+        let in_r: bool = b_eval_op(in_s_r, b_fill_inside(wc.r, ctx.fill_rule), op)
+        if in_l == in_r { continue }
+        if in_l {
+            ctx.loop_px[n_kept] = ax
+            ctx.loop_py[n_kept] = ay
+            ctx.clean_px[n_kept] = bx
+            ctx.clean_py[n_kept] = by
+        } else {
+            ctx.loop_px[n_kept] = bx
+            ctx.loop_py[n_kept] = by
+            ctx.clean_px[n_kept] = ax
+            ctx.clean_py[n_kept] = ay
+        }
+        n_kept = n_kept + 1u64
+    }
+    if n_kept == 0u64 { return 0i32 }
+
+    // Move kept directed edges back into b_ax/ay/bx/by and sort by start vertex.
+    for i in 0u64..n_kept {
+        ctx.b_ax[i] = ctx.loop_px[i]
+        ctx.b_ay[i] = ctx.loop_py[i]
+        ctx.b_bx[i] = ctx.clean_px[i]
+        ctx.b_by[i] = ctx.clean_py[i]
+        ctx.b_used[i] = 0u8
+    }
+    let sr2 = b_sort_b_edges(mut ctx, n_kept)
+
+    // Trace closed loops and split figure-8 pinch walks into simple rings.
+    let max_raw_pts: u64 = ctx.raw_px.len()
+    let max_raw_paths: u64 = ctx.raw_off.len()
+    let n_raw_pts: u64 = 0u64
+    let n_raw_paths: u64 = 0u64
+
+    for start_oi in 0u64..n_kept {
+        let start_idx: u64 = ctx.b_order[start_oi].to_u64()
+        if ctx.b_used[start_idx] != 0u8 { continue }
+        let cur_idx: u64 = start_idx
+        let sx: i64 = ctx.b_ax[start_idx]
+        let sy: i64 = ctx.b_ay[start_idx]
+        let l_len: u64 = 0u64
+        let closed: bool = false
+        let step: u64 = 0u64
+        while true {
+            if step > n_kept { break }
+            if ctx.b_used[cur_idx] != 0u8 { break }
+            ctx.b_used[cur_idx] = 1u8
+            ctx.loop_px[l_len] = ctx.b_ax[cur_idx]
+            ctx.loop_py[l_len] = ctx.b_ay[cur_idx]
+            l_len = l_len + 1u64
+            let nx: i64 = ctx.b_bx[cur_idx]
+            let ny: i64 = ctx.b_by[cur_idx]
+            if nx == sx && ny == sy {
+                closed = true
+                break
+            }
+            let first_cand: u64 = b_find_edge_start(ctx, n_kept, nx, ny)
+            let rx: i64 = ctx.b_ax[cur_idx] - nx
+            let ry: i64 = ctx.b_ay[cur_idx] - ny
+            let best_idx: u64 = n_kept
+            let best_dx: i64 = 0i64
+            let best_dy: i64 = 0i64
+            let ci: u64 = first_cand
+            while true {
+                if ci >= n_kept { break }
+                let cand: u64 = ctx.b_order[ci].to_u64()
+                if ctx.b_ax[cand] != nx || ctx.b_ay[cand] != ny { break }
+                if ctx.b_used[cand] == 0u8 {
+                    let cdx: i64 = ctx.b_bx[cand] - ctx.b_ax[cand]
+                    let cdy: i64 = ctx.b_by[cand] - ctx.b_ay[cand]
+                    if best_idx == n_kept || b_cw_turn_less(rx, ry, cdx, cdy, best_dx, best_dy) {
+                        best_idx = cand
+                        best_dx = cdx
+                        best_dy = cdy
+                    }
+                }
+                ci = ci + 1u64
+            }
+            if best_idx == n_kept { break }
+            cur_idx = best_idx
+            step = step + 1u64
+        }
+
+        if closed && l_len >= 3u64 {
+            // Split figure-8 pinch walks into simple rings using active stack scan.
+            let act_len: u64 = 0u64
+            for k in 0u64..l_len {
+                let px: i64 = ctx.loop_px[k]
+                let py: i64 = ctx.loop_py[k]
+                let found: u64 = act_len
+                for a in 0u64..act_len {
+                    if ctx.active_px[a] == px && ctx.active_py[a] == py {
+                        found = a
+                        break
+                    }
+                }
+                if found < act_len {
+                    let sub_len: u64 = act_len - found
+                    if sub_len >= 3u64 {
+                        // Canonicalize ring (dedupe + drop collinear + non-zero area).
+                        let c_len: u64 = 0u64
+                        for r in 0u64..sub_len {
+                            let qx: i64 = ctx.active_px[found + r]
+                            let qy: i64 = ctx.active_py[found + r]
+                            if c_len == 0u64 || qx != ctx.clean_px[c_len - 1u64] || qy != ctx.clean_py[c_len - 1u64] {
+                                ctx.clean_px[c_len] = qx
+                                ctx.clean_py[c_len] = qy
+                                c_len = c_len + 1u64
+                            }
+                        }
+                        while true {
+                            if c_len <= 1u64 { break }
+                            if ctx.clean_px[c_len - 1u64] != ctx.clean_px[0] || ctx.clean_py[c_len - 1u64] != ctx.clean_py[0] { break }
+                            c_len = c_len - 1u64
+                        }
+                        if c_len >= 3u64 {
+                            let r_off: u64 = n_raw_pts
+                            let r_len: u64 = 0u64
+                            let p_prev_x: i64 = ctx.clean_px[c_len - 1u64]
+                            let p_prev_y: i64 = ctx.clean_py[c_len - 1u64]
+                            for ci2 in 0u64..c_len {
+                                let cx: i64 = ctx.clean_px[ci2]
+                                let cy: i64 = ctx.clean_py[ci2]
+                                let ni: u64 = ci2 + 1u64
+                                if ni >= c_len { ni = 0u64 }
+                                let nx2: i64 = ctx.clean_px[ni]
+                                let ny2: i64 = ctx.clean_py[ni]
+                                if b_cross_nonzero(cx - p_prev_x, ny2 - cy, cy - p_prev_y, nx2 - cx) {
+                                    if n_raw_pts + r_len >= max_raw_pts {
+                                        ctx.out_error = 3i32
+                                        return 3i32
+                                    }
+                                    ctx.raw_px[r_off + r_len] = cx
+                                    ctx.raw_py[r_off + r_len] = cy
+                                    r_len = r_len + 1u64
+                                }
+                                p_prev_x = cx
+                                p_prev_y = cy
+                            }
+                            if r_len >= 3u64 {
+                                let area: I128 = b_path_area_2(ctx, r_off, r_len)
+                                if area.lo != 0u64 || area.hi != 0i64 {
+                                    if n_raw_paths >= max_raw_paths {
+                                        ctx.out_error = 3i32
+                                        return 3i32
+                                    }
+                                    ctx.raw_off[n_raw_paths] = r_off
+                                    ctx.raw_cnt[n_raw_paths] = r_len
+                                    ctx.raw_area_lo[n_raw_paths] = area.lo
+                                    ctx.raw_area_hi[n_raw_paths] = area.hi
+                                    ctx.raw_rot[n_raw_paths] = b_min_rot(ctx, r_off, r_len)
+                                    n_raw_paths = n_raw_paths + 1u64
+                                    n_raw_pts = n_raw_pts + r_len
+                                }
+                            }
+                        }
+                    }
+                    act_len = found + 1u64
+                } else {
+                    ctx.active_px[act_len] = px
+                    ctx.active_py[act_len] = py
+                    act_len = act_len + 1u64
+                }
+            }
+            // Remaining active ring.
+            if act_len >= 3u64 {
+                let c_len2: u64 = 0u64
+                for r in 0u64..act_len {
+                    let qx: i64 = ctx.active_px[r]
+                    let qy: i64 = ctx.active_py[r]
+                    if c_len2 == 0u64 || qx != ctx.clean_px[c_len2 - 1u64] || qy != ctx.clean_py[c_len2 - 1u64] {
+                        ctx.clean_px[c_len2] = qx
+                        ctx.clean_py[c_len2] = qy
+                        c_len2 = c_len2 + 1u64
+                    }
+                }
+                while true {
+                    if c_len2 <= 1u64 { break }
+                    if ctx.clean_px[c_len2 - 1u64] != ctx.clean_px[0] || ctx.clean_py[c_len2 - 1u64] != ctx.clean_py[0] { break }
+                    c_len2 = c_len2 - 1u64
+                }
+                if c_len2 >= 3u64 {
+                    let r_off2: u64 = n_raw_pts
+                    let r_len2: u64 = 0u64
+                    let p_prev_x2: i64 = ctx.clean_px[c_len2 - 1u64]
+                    let p_prev_y2: i64 = ctx.clean_py[c_len2 - 1u64]
+                    for ci3 in 0u64..c_len2 {
+                        let cx: i64 = ctx.clean_px[ci3]
+                        let cy: i64 = ctx.clean_py[ci3]
+                        let ni: u64 = ci3 + 1u64
+                        if ni >= c_len2 { ni = 0u64 }
+                        let nx2: i64 = ctx.clean_px[ni]
+                        let ny2: i64 = ctx.clean_py[ni]
+                        if b_cross_nonzero(cx - p_prev_x2, ny2 - cy, cy - p_prev_y2, nx2 - cx) {
+                            if n_raw_pts + r_len2 >= max_raw_pts {
+                                ctx.out_error = 3i32
+                                return 3i32
+                            }
+                            ctx.raw_px[r_off2 + r_len2] = cx
+                            ctx.raw_py[r_off2 + r_len2] = cy
+                            r_len2 = r_len2 + 1u64
+                        }
+                        p_prev_x2 = cx
+                        p_prev_y2 = cy
+                    }
+                    if r_len2 >= 3u64 {
+                        let area2: I128 = b_path_area_2(ctx, r_off2, r_len2)
+                        if area2.lo != 0u64 || area2.hi != 0i64 {
+                            if n_raw_paths >= max_raw_paths {
+                                ctx.out_error = 3i32
+                                return 3i32
+                            }
+                            ctx.raw_off[n_raw_paths] = r_off2
+                            ctx.raw_cnt[n_raw_paths] = r_len2
+                            ctx.raw_area_lo[n_raw_paths] = area2.lo
+                            ctx.raw_area_hi[n_raw_paths] = area2.hi
+                            ctx.raw_rot[n_raw_paths] = b_min_rot(ctx, r_off2, r_len2)
+                            n_raw_paths = n_raw_paths + 1u64
+                            n_raw_pts = n_raw_pts + r_len2
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if n_raw_paths == 0u64 { return 0i32 }
+    let total_area: I128 = zero
+    for pi in 0u64..n_raw_paths {
+        total_area = i128_add(total_area, I128 { lo: ctx.raw_area_lo[pi], hi: ctx.raw_area_hi[pi] })
+    }
+    if i128_cmp(total_area, zero) <= 0i8 { return 0i32 }
+
+    let sr3 = b_sort_raw(mut ctx, n_raw_paths)
+    let ow: u64 = 0u64
+    for oi in 0u64..n_raw_paths {
+        let pi: u64 = ctx.sort_idx[oi].to_u64()
+        let off: u64 = ctx.raw_off[pi]
+        let cnt: u64 = ctx.raw_cnt[pi]
+        let rot: u64 = ctx.raw_rot[pi]
+        ctx.out_offset[oi] = ow
+        ctx.out_count[oi] = cnt
+        for k in 0u64..cnt {
+            let rk: u64 = rot + k
+            if rk >= cnt { rk = rk - cnt }
+            ctx.out_px[ow + k] = ctx.raw_px[off + rk]
+            ctx.out_py[ow + k] = ctx.raw_py[off + rk]
+        }
+        ow = ow + cnt
+    }
+    ctx.out_n_paths = n_raw_paths
+    ctx.out_n_points = ow
+    0i32
+}
+
+pub fn m3_boolean_eval(mut ctx: BoolCtx) -> i32 {
+    let n_sp: u64 = ctx.subj_offset.len()
+    let n_spts: u64 = ctx.subj_px.len()
+    m3_boolean_eval_prefix(mut ctx, n_sp, n_spts)
+}

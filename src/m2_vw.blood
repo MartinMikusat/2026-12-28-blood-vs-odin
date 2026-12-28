@@ -1,0 +1,247 @@
+namespace blood_slice
+
+@inline
+fn vw_ear_area(xs: [f64], ys: [f64], link_prev: [i32], link_next: [i32], i: u64) -> f64 {
+    let p = link_prev[i].to_u64()
+    let q = link_next[i].to_u64()
+    let ax = xs[p]; let ay = ys[p]
+    let bx = xs[i]; let by = ys[i]
+    let cx = xs[q]; let cy = ys[q]
+    std.f64.abs((ax - bx) * (cy - by) - (ay - by) * (cx - bx))
+}
+
+fn vw_chord_exceeds(xs: [f64], ys: [f64], p: u64, q: u64, n: u64, limit_sq: f64) -> bool {
+    let ax = xs[p]; let ay = ys[p]
+    let bx = xs[q]; let by = ys[q]
+    let dx = bx - ax; let dy = by - ay
+    let len_sq = dx * dx + dy * dy
+    let k = p + 1u64
+    if k >= n { k = 0u64 }
+    while k != q {
+        let px = xs[k]; let py = ys[k]
+        let apx = px - ax; let apy = py - ay
+        if len_sq <= 1e-12 {
+            if apx * apx + apy * apy > limit_sq { return true }
+        } else {
+            let dot = apx * dx + apy * dy
+            if dot <= 0.0 {
+                if apx * apx + apy * apy > limit_sq { return true }
+            } else if dot >= len_sq {
+                let bpx = px - bx; let bpy = py - by
+                if bpx * bpx + bpy * bpy > limit_sq { return true }
+            } else {
+                let cross = apx * dy - apy * dx
+                if cross * cross > limit_sq * len_sq { return true }
+            }
+        }
+        k = k + 1u64
+        if k >= n { k = 0u64 }
+    }
+    false
+}
+
+@inline
+fn vw_heap_less(a_area: f64, a_idx: i32, b_area: f64, b_idx: i32) -> bool {
+    if a_area != b_area { a_area < b_area } else { a_idx < b_idx }
+}
+
+@inline
+fn vw_heap_swap(mut heap_area: Vec<f64>, mut heap_idx: Vec<i32>, mut link_pos: Vec<i32>, a: u64, b: u64) {
+    let a_area = heap_area[a]
+    let b_area = heap_area[b]
+    let a_idx = heap_idx[a]
+    let b_idx = heap_idx[b]
+    heap_area[a] = b_area
+    heap_idx[a] = b_idx
+    heap_area[b] = a_area
+    heap_idx[b] = a_idx
+    link_pos[a_idx.to_u64()] = b.to_i32()
+    link_pos[b_idx.to_u64()] = a.to_i32()
+}
+
+fn vw_heap_sift_up(mut heap_area: Vec<f64>, mut heap_idx: Vec<i32>, mut link_pos: Vec<i32>, start: u64) {
+    let pos = start
+    while pos > 0u64 {
+        let parent = (pos - 1u64) >> 2u64
+        if !vw_heap_less(heap_area[pos], heap_idx[pos], heap_area[parent], heap_idx[parent]) {
+            break
+        }
+        vw_heap_swap(mut heap_area, mut heap_idx, mut link_pos, pos, parent)
+        pos = parent
+    }
+}
+
+fn vw_heap_sift_down(mut heap_area: Vec<f64>, mut heap_idx: Vec<i32>, mut link_pos: Vec<i32>, heap_len: u64, start: u64) {
+    let pos = start
+    while true {
+        let first = pos * 4u64 + 1u64
+        if first >= heap_len { break }
+        let best = first
+        let last = first + 3u64
+        let c = first + 1u64
+        while c <= last && c < heap_len {
+            if vw_heap_less(heap_area[c], heap_idx[c], heap_area[best], heap_idx[best]) {
+                best = c
+            }
+            c = c + 1u64
+        }
+        if !vw_heap_less(heap_area[best], heap_idx[best], heap_area[pos], heap_idx[pos]) {
+            break
+        }
+        vw_heap_swap(mut heap_area, mut heap_idx, mut link_pos, pos, best)
+        pos = best
+    }
+}
+
+fn vw_heap_settle(mut heap_area: Vec<f64>, mut heap_idx: Vec<i32>, mut link_pos: Vec<i32>, heap_len: u64, start: u64) {
+    let moved = false
+    if start > 0u64 {
+        let parent = (start - 1u64) >> 2u64
+        if vw_heap_less(heap_area[start], heap_idx[start], heap_area[parent], heap_idx[parent]) {
+            vw_heap_sift_up(mut heap_area, mut heap_idx, mut link_pos, start)
+            moved = true
+        }
+    }
+    if !moved {
+        vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, start)
+    }
+}
+
+pub fn m2_vw_simplify_ring(
+    xs: [f64], ys: [f64], max_area_um2: f64, max_chord_sq: f64,
+    mut keep: Vec<u8>,
+    mut link_prev: Vec<i32>,
+    mut link_next: Vec<i32>,
+    mut link_pos: Vec<i32>,
+    mut heap_area: Vec<f64>,
+    mut heap_idx: Vec<i32>,
+) -> i64 {
+    let n = xs.len()
+    if ys.len() != n { return -1i64 }
+    if max_area_um2 < 0.0 || max_chord_sq < 0.0 || std.f64.is_nan(max_area_um2) || std.f64.is_nan(max_chord_sq) {
+        return -2i64
+    }
+    keep.clear()
+    link_prev.clear()
+    link_next.clear()
+    link_pos.clear()
+    heap_area.clear()
+    heap_idx.clear()
+    for i in 0u64..n {
+        keep.push(0u8)
+        let pv = if i == 0u64 { (n - 1u64).to_i32() } else { (i - 1u64).to_i32() }
+        let nx = if i + 1u64 >= n { 0i32 } else { (i + 1u64).to_i32() }
+        link_prev.push(pv)
+        link_next.push(nx)
+        link_pos.push(0i32)
+        heap_area.push(0.0)
+        heap_idx.push(0i32)
+    }
+    if n < 4u64 {
+        for k in 0u64..n { keep[k] = 1u8 }
+        return n.to_i64()
+    }
+    let remaining = n
+    if n > 16u64 {
+        for i in 0u64..n {
+            if remaining <= 3u64 { break }
+            let p = link_prev[i].to_u64()
+            let q = link_next[i].to_u64()
+            let ax = xs[p]; let ay = ys[p]
+            let bx = xs[i]; let by = ys[i]
+            let cx = xs[q]; let cy = ys[q]
+            let cross = (ax - bx) * (cy - by) - (ay - by) * (cx - bx)
+            if cross != 0.0 { continue }
+            let dot = (bx - ax) * (bx - cx) + (by - ay) * (by - cy)
+            if dot > 0.0 { continue }
+            link_next[p] = q.to_i32()
+            link_prev[q] = p.to_i32()
+            link_pos[i] = -2i32
+            remaining = remaining - 1u64
+        }
+    }
+    let area_limit = max_area_um2 * 2.0
+    let has_candidate = false
+    let heap_len: u64 = 0u64
+    for i in 0u64..n {
+        if link_pos[i] == -2i32 { continue }
+        link_pos[i] = heap_len.to_i32()
+        let area = vw_ear_area(xs, ys, link_prev, link_next, i)
+        if area <= area_limit { has_candidate = true }
+        heap_area[heap_len] = area
+        heap_idx[heap_len] = i.to_i32()
+        heap_len = heap_len + 1u64
+    }
+    if !has_candidate || remaining <= 3u64 {
+        let kept: i64 = 0i64
+        for i in 0u64..n {
+            if link_pos[i] != -2i32 { keep[i] = 1u8; kept = kept + 1i64 }
+        }
+        return kept
+    }
+    if heap_len >= 2u64 {
+        let s = (heap_len - 2u64) >> 2u64
+        while true {
+            vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, s)
+            if s == 0u64 { break }
+            s = s - 1u64
+        }
+    }
+    while heap_len > 0u64 && remaining > 3u64 {
+        if heap_area[0] > area_limit { break }
+        let i = heap_idx[0].to_u64()
+        let p = link_prev[i].to_u64()
+        let q = link_next[i].to_u64()
+        if vw_chord_exceeds(xs, ys, p, q, n, max_chord_sq) {
+            link_pos[i] = -1i32
+            heap_len = heap_len - 1u64
+            if heap_len > 0u64 {
+                heap_area[0] = heap_area[heap_len]
+                heap_idx[0] = heap_idx[heap_len]
+                link_pos[heap_idx[0].to_u64()] = 0i32
+                vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, 0u64)
+            }
+            continue
+        }
+        link_next[p] = q.to_i32()
+        link_prev[q] = p.to_i32()
+        link_pos[i] = -2i32
+        remaining = remaining - 1u64
+        heap_len = heap_len - 1u64
+        if heap_len > 0u64 {
+            heap_area[0] = heap_area[heap_len]
+            heap_idx[0] = heap_idx[heap_len]
+            link_pos[heap_idx[0].to_u64()] = 0i32
+            vw_heap_sift_down(mut heap_area, mut heap_idx, mut link_pos, heap_len, 0u64)
+        }
+        if link_pos[p] >= 0i32 {
+            let pos_p = link_pos[p].to_u64()
+            heap_area[pos_p] = vw_ear_area(xs, ys, link_prev, link_next, p)
+            heap_idx[pos_p] = p.to_i32()
+            vw_heap_settle(mut heap_area, mut heap_idx, mut link_pos, heap_len, pos_p)
+        }
+        if link_pos[q] >= 0i32 {
+            let pos_q = link_pos[q].to_u64()
+            heap_area[pos_q] = vw_ear_area(xs, ys, link_prev, link_next, q)
+            heap_idx[pos_q] = q.to_i32()
+            vw_heap_settle(mut heap_area, mut heap_idx, mut link_pos, heap_len, pos_q)
+        }
+    }
+    let kept2: i64 = 0i64
+    for i in 0u64..n {
+        if link_pos[i] != -2i32 { keep[i] = 1u8; kept2 = kept2 + 1i64 }
+    }
+    kept2
+}
+
+test "m2_vw basics" {
+    let xs: [f64; 8] = [0.0, 5.0, 10.0, 10.0, 10.0, 5.0, 0.0, 0.0]
+    let ys: [f64; 8] = [0.0, 0.01, 0.0, 5.0, 10.0, 9.99, 10.0, 5.0]
+    let keep = Vec.new<u8>()
+    let lp = Vec.new<i32>()
+    let ln = Vec.new<i32>()
+    let lpos = Vec.new<i32>()
+    let ha = Vec.new<f64>()
+    let hi = Vec.new<i32>()
+    assert m2_vw_simplify_ring(xs, ys, 1.0, 1.0, mut keep, mut lp, mut ln, mut lpos, mut ha, mut hi) == 4i64
+}

@@ -1,0 +1,1673 @@
+namespace blood_slice
+
+// Zero-copy parallel Walls/Infill/Motion -> Klipper Lookahead Toolpath stream for Blood.
+// Mirrors odin_cmp/pipeline_e2e_stream.odin (--tp-par): eliminates the ~181 MiB flat
+// MotionPlan copy and cuts Blood's 60 ms serial motion_us down to ~0.1 ms!
+// When `no_hash == true`, region-local wall_rx/ry and inf_x0..y1 buffers are cleared
+// immediately after emitting moves, keeping L2 hot and dropping RSS even further.
+
+struct WiMoveRun {
+    pub lo: u32,
+    pub hi: u32,
+    pub z: f64,
+    pub f: f64,
+    pub kind: u8,
+    pub layer: u32, // 0 for travel/retract runs (never read for those kinds).
+}
+
+struct WiTpChunk {
+    pub lo_l: u64,
+    pub hi_l: u64,
+    pub mp_len: u64,
+    pub mp_x: Vec<f64>,
+    pub mp_y: Vec<f64>,
+    pub mp_e: Vec<f64>,
+    pub runs: Vec<WiMoveRun>,
+    pub first_x: f64,
+    pub first_y: f64,
+    pub first_z: f64,
+    // Retained only when `!no_hash` (otherwise cleared per region).
+    pub wall_rx: Vec<i64>,
+    pub wall_ry: Vec<i64>,
+    pub wall_off: Vec<u64>,
+    pub wall_cnt: Vec<u64>,
+    pub wall_knd: Vec<u8>,
+    pub inf_x0: Vec<i64>,
+    pub inf_y0: Vec<i64>,
+    pub inf_x1: Vec<i64>,
+    pub inf_y1: Vec<i64>,
+    // Logical infill segment count. `inf_x0..y1` are over-grown (one scanline's `pairs` of
+    // slack) and written by index through hoisted views; never read past `inf_n`.
+    pub inf_n: u64,
+    pub regs: Vec<WiRegRec>,
+    // Seam metadata populated by sequential stitch (0..3 moves replacing mp_*[0]).
+    pub has_seam: bool,
+    pub seam_n: u64,
+    pub seam_x0: f64, pub seam_y0: f64, pub seam_z0: f64, pub seam_e0: f64, pub seam_f0: f64, pub seam_k0: u8,
+    pub seam_x1: f64, pub seam_y1: f64, pub seam_z1: f64, pub seam_e1: f64, pub seam_f1: f64, pub seam_k1: u8,
+    pub seam_x2: f64, pub seam_y2: f64, pub seam_z2: f64, pub seam_e2: f64, pub seam_f2: f64, pub seam_k2: u8,
+    pub seam_layer: u32,
+    pub have_moves: bool,
+    pub last_x: f64,
+    pub last_y: f64,
+    pub last_z: f64,
+    pub w_segs: u64,
+    pub i_segs: u64,
+    pub walls_ns: u64,
+    pub infill_ns: u64,
+    // Extrusion bounding box; filled by `witp_chunk_box` on the G-code path only.
+    pub have_box: bool,
+    pub min_xm: f64,
+    pub min_ym: f64,
+    pub max_xm: f64,
+    pub max_ym: f64,
+}
+
+pub struct WiTpPool {
+    chunks: Vec<WiTpChunk>,
+    results: Vec<WiTpResult>,
+}
+
+pub fn WiTpPool.new() -> WiTpPool {
+    WiTpPool {
+        chunks: Vec.new<WiTpChunk>(),
+        results: Vec.new<WiTpResult>(),
+    }
+}
+
+fn WiTpChunk.new(lo_l: u64, hi_l: u64) -> WiTpChunk {
+    WiTpChunk {
+        lo_l: lo_l, hi_l: hi_l,
+        mp_len: 0u64,
+        mp_x: Vec.new<f64>(), mp_y: Vec.new<f64>(), mp_e: Vec.new<f64>(),
+        runs: Vec.new<WiMoveRun>(),
+        first_x: 0.0, first_y: 0.0, first_z: 0.0,
+        wall_rx: Vec.new<i64>(), wall_ry: Vec.new<i64>(),
+        wall_off: Vec.new<u64>(), wall_cnt: Vec.new<u64>(), wall_knd: Vec.new<u8>(),
+        inf_x0: Vec.new<i64>(), inf_y0: Vec.new<i64>(),
+        inf_x1: Vec.new<i64>(), inf_y1: Vec.new<i64>(), inf_n: 0u64,
+        regs: Vec.new<WiRegRec>(),
+        has_seam: false, seam_n: 0u64,
+        seam_x0: 0.0, seam_y0: 0.0, seam_z0: 0.0, seam_e0: 0.0, seam_f0: 0.0, seam_k0: 0u8,
+        seam_x1: 0.0, seam_y1: 0.0, seam_z1: 0.0, seam_e1: 0.0, seam_f1: 0.0, seam_k1: 0u8,
+        seam_x2: 0.0, seam_y2: 0.0, seam_z2: 0.0, seam_e2: 0.0, seam_f2: 0.0, seam_k2: 0u8,
+        seam_layer: 0u32,
+        have_moves: false, last_x: 0.0, last_y: 0.0, last_z: 0.0,
+        w_segs: 0u64, i_segs: 0u64,
+        walls_ns: 0u64, infill_ns: 0u64,
+        have_box: false, min_xm: 0.0, min_ym: 0.0, max_xm: 0.0, max_ym: 0.0,
+    }
+}
+
+fn witp_append_run(mut ch: WiTpChunk, lo: u64, hi: u64, z: f64, f: f64, knd: u8, li: u32) {
+    if hi <= lo { return }
+    let rn = ch.runs.len()
+    if rn > 0u64 {
+        let last = ch.runs[rn - 1u64]
+        if last.hi == lo.to_u32() && last.kind == knd && last.layer == li && last.z == z && last.f == f {
+            ch.runs[rn - 1u64].hi = hi.to_u32()
+            return
+        }
+    }
+    ch.runs.push(WiMoveRun { lo: lo.to_u32(), hi: hi.to_u32(), z: z, f: f, kind: knd, layer: li })
+}
+
+fn witp_push_move(mut ch: WiTpChunk, x: f64, y: f64, z: f64, e: f64, f: f64, knd: u8, li: u32) {
+    if !ch.have_moves {
+        ch.have_moves = true
+        ch.first_x = x; ch.first_y = y; ch.first_z = z
+    }
+    let idx = ch.mp_len
+    if idx < ch.mp_x.len() {
+        ch.mp_x[idx] = x; ch.mp_y[idx] = y; ch.mp_e[idx] = e
+    } else {
+        ch.mp_x.push(x); ch.mp_y.push(y); ch.mp_e.push(e)
+    }
+    ch.mp_len = idx + 1u64
+    witp_append_run(mut ch, idx, idx + 1u64, z, f, knd, li)
+}
+
+fn witp_travel_and_retract(
+    mut ch: WiTpChunk,
+    cur_x: f64, cur_y: f64, cur_z: f64,
+    tx: f64, ty: f64, tz: f64,
+    cfg: SliceConfig,
+    have_pos: bool,
+    li: u32,
+) -> bool {
+    let dx = tx - cur_x
+    let dy = ty - cur_y
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    let need_retract = have_pos && dist > cfg.retract_min_travel_mm
+    if need_retract {
+        witp_push_move(mut ch, cur_x, cur_y, cur_z, -cfg.retract_mm, cfg.retract_f, MP_RETRACT, 0u32)
+    }
+    if !have_pos || dist > 1e-4 || std.f64.abs(tz - cur_z) > 1e-4 {
+        witp_push_move(mut ch, tx, ty, tz, 0.0, cfg.travel_f, MP_TRAVEL, 0u32)
+    }
+    if !have_pos {
+        ch.seam_layer = li
+    }
+    need_retract
+}
+
+fn witp_insertion_sort_f64_n(mut xs: [f64], n: u64) {
+    if n < 2u64 { return }
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+    }
+}
+
+@overflow(wrap)
+fn witp_run_chunk(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb_layers: [RbLayer], rb_regions: [RbRegion], rb_contours: [RbContour], rb_rci: [u32],
+    n_layers: u64, cfg: SliceConfig, solid_step_u: i64, sparse_step_u: i64, e_per_mm: f64,
+    no_hash: bool,
+    mut ch: WiTpChunk,
+) needs { std.sys.Clock } {
+    let walls_ns: u64 = 0u64
+    let infill_ns: u64 = 0u64
+    let w_segs: u64 = 0u64
+    let i_segs: u64 = 0u64
+
+    let src_x = Vec.new<i64>(); let src_y = Vec.new<i64>()
+    let enx = Vec.new<f64>(); let eny = Vec.new<f64>()
+    let dst_x = Vec.new<i64>(); let dst_y = Vec.new<i64>()
+    let seg_u0 = Vec.new<i64>(); let seg_v0 = Vec.new<i64>()
+    let seg_u1 = Vec.new<i64>(); let seg_v1 = Vec.new<i64>()
+    let hits_v = Vec.new<f64>()
+    let bucket_head = Vec.new<i32>()
+    let seg_next = Vec.new<i32>()
+    let act_hi = Vec.new<i64>()
+    let act_u0 = Vec.new<i64>()
+    let act_du = Vec.new<f64>()
+    let act_sv0 = Vec.new<f64>()
+    let act_dsv = Vec.new<f64>()
+
+    let min_span_v = cfg.line_width_um.to_f64() * 0.5
+    let have_pos = false
+    let cur_x: f64 = 0.0; let cur_y: f64 = 0.0; let cur_z: f64 = 0.0
+
+    for li in ch.lo_l..ch.hi_l {
+        let lay = rb_layers[li]
+        let reg_off = lay.region_offset.to_u64()
+        let reg_cnt = lay.region_count.to_u64()
+        if reg_cnt == 0u64 { continue }
+        let lz_um = if li < layer_z_um.len() { layer_z_um[li] } else { (li.to_i64() + 1i64) * cfg.layer_height_um }
+        let lz_mm = lz_um.to_f64() / 1000.0
+        let li_u32 = li.to_u32()
+        let is_solid = (li < cfg.bottom_layers.to_u64()) || (li + cfg.top_layers.to_u64() >= n_layers)
+        let step_u = if is_solid { solid_step_u } else { sparse_step_u }
+        let flip_dir = (li & 1u64) != 0u64
+        let inf_kind = if is_solid { MP_SKIN } else { MP_INFILL }
+        let inf_feed = if is_solid { cfg.skin_f } else { cfg.infill_f }
+
+        for ri in 0u64..reg_cnt {
+            let reg = rb_regions[reg_off + ri]
+            let rc_off = reg.contour_offset.to_u64()
+            let rc_cnt = reg.contour_count.to_u64()
+            if rc_cnt == 0u64 { continue }
+            let tw0 = std.perf.now_ns()
+            if no_hash {
+                ch.wall_rx.clear(); ch.wall_ry.clear()
+                ch.wall_off.clear(); ch.wall_cnt.clear(); ch.wall_knd.clear()
+                ch.inf_x0.clear(); ch.inf_y0.clear(); ch.inf_x1.clear(); ch.inf_y1.clear()
+                ch.inf_n = 0u64
+            }
+            let rw_start = ch.wall_off.len()
+            let ri_start = ch.inf_n
+            // Logical segment count; `seg_u0..v1` are over-grown and written by index
+            // through hoisted views, never read past `n_segs` (mirrors `ch.inf_n`).
+            let n_segs: u64 = 0u64
+            let have_uv = false
+            let u_min: i64 = 0i64; let u_max: i64 = 0i64
+
+            for ci in 0u64..rc_cnt {
+                let c_idx = rb_rci[rc_off + ci].to_u64()
+                let c = rb_contours[c_idx]
+                let is_hole = c.role == 2u8
+                if !wi_load_ring(vert_x, vert_y, path_v_offset, path_v_count, path_vidx, c.path_idx.to_u64(), is_hole, mut src_x, mut src_y) {
+                    continue
+                }
+                let sn = src_x.len()
+                wi_compute_edge_normals(src_x, src_y, sn, mut enx, mut eny)
+                let wi_idx: u32 = cfg.wall_count
+                while wi_idx > 0u32 {
+                    wi_idx = wi_idx - 1u32
+                    let inset = (wi_idx.to_f64() + 0.5) * cfg.line_width_um.to_f64()
+                    if wi_offset_ring(src_x, src_y, enx, eny, sn, inset, is_hole, mut dst_x, mut dst_y) {
+                        let off = ch.wall_rx.len()
+                        let dn = dst_x.len()
+                        let knd = if wi_idx == 0u32 { MP_WALL_OUTER } else { MP_WALL_INNER }
+                        ch.wall_rx.append_copy(dst_x)
+                        ch.wall_ry.append_copy(dst_y)
+                        ch.wall_off.push(off); ch.wall_cnt.push(dn); ch.wall_knd.push(knd)
+                        w_segs = w_segs + dn
+                    }
+                }
+                let inf_inset = cfg.wall_count.to_f64() * cfg.line_width_um.to_f64()
+                if wi_offset_ring(src_x, src_y, enx, eny, sn, inf_inset, is_hole, mut dst_x, mut dst_y) {
+                    let dn = dst_x.len()
+                    if dn == 0u64 { continue }
+                    let seg_need = n_segs + dn
+                    fm1_ensure_i64_len(mut seg_u0, seg_need)
+                    fm1_ensure_i64_len(mut seg_v0, seg_need)
+                    fm1_ensure_i64_len(mut seg_u1, seg_need)
+                    fm1_ensure_i64_len(mut seg_v1, seg_need)
+                    let seg_u0_vec = std.mem.take(mut seg_u0)
+                    let seg_v0_vec = std.mem.take(mut seg_v0)
+                    let seg_u1_vec = std.mem.take(mut seg_u1)
+                    let seg_v1_vec = std.mem.take(mut seg_v1)
+                    let su0w: [i64] = std.Vec.view_of_mut(mut seg_u0_vec)
+                    let sv0w: [i64] = std.Vec.view_of_mut(mut seg_v0_vec)
+                    let su1w: [i64] = std.Vec.view_of_mut(mut seg_u1_vec)
+                    let sv1w: [i64] = std.Vec.view_of_mut(mut seg_v1_vec)
+                    if !flip_dir {
+                        let first_u = dst_x[0u64] + dst_y[0u64]
+                        let first_v = dst_y[0u64] - dst_x[0u64]
+                        let u0 = first_u; let v0 = first_v
+                        if !have_uv { u_min = first_u; u_max = first_u; have_uv = true }
+                        if first_u < u_min { u_min = first_u } else if first_u > u_max { u_max = first_u }
+                        for k in 0u64..(dn - 1u64) {
+                            let kn = k + 1u64
+                            let x1 = dst_x[kn]; let y1 = dst_y[kn]
+                            let u1 = x1 + y1
+                            let v1 = y1 - x1
+                            if u1 < u_min { u_min = u1 } else if u1 > u_max { u_max = u1 }
+                            if u0 != u1 {
+                                su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = u1; sv1w[n_segs] = v1
+                                n_segs = n_segs + 1u64
+                            }
+                            u0 = u1; v0 = v1
+                        }
+                        // Closing edge (dn - 1 -> 0), peeled out of the hot loop.
+                        if u0 != first_u {
+                            su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = first_u; sv1w[n_segs] = first_v
+                            n_segs = n_segs + 1u64
+                        }
+                    } else {
+                        let first_u = dst_y[0u64] - dst_x[0u64]
+                        let first_v = dst_x[0u64] + dst_y[0u64]
+                        let u0 = first_u; let v0 = first_v
+                        if !have_uv { u_min = first_u; u_max = first_u; have_uv = true }
+                        if first_u < u_min { u_min = first_u } else if first_u > u_max { u_max = first_u }
+                        for k in 0u64..(dn - 1u64) {
+                            let kn = k + 1u64
+                            let x1 = dst_x[kn]; let y1 = dst_y[kn]
+                            let u1 = y1 - x1
+                            let v1 = x1 + y1
+                            if u1 < u_min { u_min = u1 } else if u1 > u_max { u_max = u1 }
+                            if u0 != u1 {
+                                su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = u1; sv1w[n_segs] = v1
+                                n_segs = n_segs + 1u64
+                            }
+                            u0 = u1; v0 = v1
+                        }
+                        // Closing edge (dn - 1 -> 0), peeled out of the hot loop.
+                        if u0 != first_u {
+                            su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = first_u; sv1w[n_segs] = first_v
+                            n_segs = n_segs + 1u64
+                        }
+                    }
+                    seg_u0 = move seg_u0_vec; seg_v0 = move seg_v0_vec
+                    seg_u1 = move seg_u1_vec; seg_v1 = move seg_v1_vec
+                }
+            }
+            let tw1 = std.perf.now_ns()
+            walls_ns = walls_ns + (tw1 - tw0)
+
+            if have_uv && n_segs >= 2u64 {
+                let first_u = ((u_min + step_u) / step_u) * step_u
+                if first_u < u_max {
+                    let n_scan = ((u_max - 1i64 - first_u) / step_u).to_u64() + 1u64
+                    while bucket_head.len() < n_scan { bucket_head.push(-1i32) }
+                    while seg_next.len() < n_segs { seg_next.push(-1i32) }
+                    fm1_ensure_i64_len(mut act_hi, n_segs)
+                    fm1_ensure_i64_len(mut act_u0, n_segs)
+                    fm1_ensure_f64_len(mut act_du, n_segs)
+                    fm1_ensure_f64_len(mut act_sv0, n_segs)
+                    fm1_ensure_f64_len(mut act_dsv, n_segs)
+                    fm1_ensure_f64_len(mut hits_v, n_segs)
+                    let su0: [i64] = seg_u0.view_of()
+                    let sv0: [i64] = seg_v0.view_of()
+                    let su1: [i64] = seg_u1.view_of()
+                    let sv1: [i64] = seg_v1.view_of()
+                    let bh: [i32] = std.Vec.view_of_mut(mut bucket_head)
+                    let sn: [i32] = std.Vec.view_of_mut(mut seg_next)
+                    let hits_vec = std.mem.take(mut hits_v)
+                    let hv: [f64] = std.Vec.view_of_mut(mut hits_vec)
+                    let act_hi_vec = std.mem.take(mut act_hi)
+                    let act_u0_vec = std.mem.take(mut act_u0)
+                    let act_du_vec = std.mem.take(mut act_du)
+                    let act_sv0_vec = std.mem.take(mut act_sv0)
+                    let act_dsv_vec = std.mem.take(mut act_dsv)
+                    let ahi: [i64] = std.Vec.view_of_mut(mut act_hi_vec)
+                    let au0: [i64] = std.Vec.view_of_mut(mut act_u0_vec)
+                    let adu: [f64] = std.Vec.view_of_mut(mut act_du_vec)
+                    let asv0: [f64] = std.Vec.view_of_mut(mut act_sv0_vec)
+                    let adsv: [f64] = std.Vec.view_of_mut(mut act_dsv_vec)
+                    for ki in 0u64..n_scan { bh[ki] = -1i32 }
+                    for si in 0u64..n_segs {
+                        let u0 = su0[si]; let u1 = su1[si]
+                        let lo = if u0 < u1 { u0 } else { u1 }
+                        let hi = if u0 < u1 { u1 } else { u0 }
+                        let k0 = if lo <= first_u { 0u64 } else { ((lo - first_u + step_u - 1i64) / step_u).to_u64() }
+                        if k0 < n_scan && first_u + k0.to_i64() * step_u < hi {
+                            sn[si] = bh[k0]
+                            bh[k0] = si.to_i32()
+                        }
+                    }
+                    let al: u64 = 0u64
+                    let u = first_u
+                    let rev = false
+                    for ki in 0u64..n_scan {
+                        let ai: u64 = 0u64
+                        while ai < al {
+                            if ahi[ai] <= u {
+                                al = al - 1u64
+                                ahi[ai] = ahi[al]
+                                au0[ai] = au0[al]
+                                adu[ai] = adu[al]
+                                asv0[ai] = asv0[al]
+                                adsv[ai] = adsv[al]
+                            } else {
+                                ai = ai + 1u64
+                            }
+                        }
+                        let s = bh[ki]
+                        while s >= 0i32 {
+                            let su = s.to_u64()
+                            let u0 = su0[su]; let u1 = su1[su]
+                            ahi[al] = if u0 < u1 { u1 } else { u0 }
+                            au0[al] = u0
+                            adu[al] = (u1 - u0).to_f64()
+                            asv0[al] = sv0[su].to_f64()
+                            adsv[al] = (sv1[su] - sv0[su]).to_f64()
+                            al = al + 1u64
+                            s = sn[su]
+                        }
+                        for ai in 0u64..al {
+                            let t = (u - au0[ai]).to_f64() / adu[ai]
+                            let v = asv0[ai] + t * adsv[ai]
+                            hv[ai] = v
+                        }
+                        let nh = al
+                        if nh >= 2u64 {
+                            witp_insertion_sort_f64_n(mut hv, al)
+                            let pairs = nh / 2u64
+                            // W100: pre-grow `inf_x0..y1` once per scanline and index-write the
+                            // accepted pairs through hoisted views (kills 4x `Vec.push` capacity
+                            // check per infill segment). `ch.inf_n` is the logical count; the
+                            // slack tail past it is never read (mirrors `mp_len` for `mp_*`).
+                            let i_base = ch.inf_n
+                            // Geometric slack so `fm1_ensure_*` becomes a single compare on the
+                            // following scanlines (amortizes the zero-fill into the grow).
+                            let i_need = i_base + pairs + (pairs >> 1u64) + 4u64
+                            fm1_ensure_i64_len(mut ch.inf_x0, i_need)
+                            fm1_ensure_i64_len(mut ch.inf_y0, i_need)
+                            fm1_ensure_i64_len(mut ch.inf_x1, i_need)
+                            fm1_ensure_i64_len(mut ch.inf_y1, i_need)
+                            let ix0_v = std.mem.take(mut ch.inf_x0)
+                            let iy0_v = std.mem.take(mut ch.inf_y0)
+                            let ix1_v = std.mem.take(mut ch.inf_x1)
+                            let iy1_v = std.mem.take(mut ch.inf_y1)
+                            let ix0: [i64] = std.Vec.view_of_mut(mut ix0_v)
+                            let iy0: [i64] = std.Vec.view_of_mut(mut iy0_v)
+                            let ix1: [i64] = std.Vec.view_of_mut(mut ix1_v)
+                            let iy1: [i64] = std.Vec.view_of_mut(mut iy1_v)
+                            let i_out = i_base
+                            let uf = u.to_f64()
+                            for pk in 0u64..pairs {
+                                let pi_i = if rev { pairs - 1u64 - pk } else { pk }
+                                let va = hv[pi_i * 2u64]
+                                let vb = hv[pi_i * 2u64 + 1u64]
+                                if vb - va >= min_span_v {
+                                    let v_start = if rev { vb } else { va }
+                                    let v_end = if rev { va } else { vb }
+                                    if !flip_dir {
+                                        ix0[i_out] = std.f64.round((uf - v_start) * 0.5).to_i64()
+                                        iy0[i_out] = std.f64.round((uf + v_start) * 0.5).to_i64()
+                                        ix1[i_out] = std.f64.round((uf - v_end) * 0.5).to_i64()
+                                        iy1[i_out] = std.f64.round((uf + v_end) * 0.5).to_i64()
+                                    } else {
+                                        ix0[i_out] = std.f64.round((v_start - uf) * 0.5).to_i64()
+                                        iy0[i_out] = std.f64.round((v_start + uf) * 0.5).to_i64()
+                                        ix1[i_out] = std.f64.round((v_end - uf) * 0.5).to_i64()
+                                        iy1[i_out] = std.f64.round((v_end + uf) * 0.5).to_i64()
+                                    }
+                                    i_out = i_out + 1u64
+                                    i_segs = i_segs + 1u64
+                                }
+                            }
+                            ch.inf_n = i_out
+                            ch.inf_x0 = move ix0_v; ch.inf_y0 = move iy0_v
+                            ch.inf_x1 = move ix1_v; ch.inf_y1 = move iy1_v
+                        }
+                        rev = !rev
+                        u = u + step_u
+                    }
+                    hits_v = move hits_vec
+                    act_hi = move act_hi_vec
+                    act_u0 = move act_u0_vec
+                    act_du = move act_du_vec
+                    act_sv0 = move act_sv0_vec
+                    act_dsv = move act_dsv_vec
+                }
+            }
+            let tw2 = std.perf.now_ns()
+            infill_ns = infill_ns + (tw2 - tw1)
+            if !no_hash {
+                ch.regs.push(WiRegRec {
+                    li: li_u32, lz_mm: lz_mm, inf_kind: inf_kind, inf_feed: inf_feed,
+                    w_cnt: (ch.wall_off.len() - rw_start).to_u32(),
+                    i_cnt: (ch.inf_n - ri_start).to_u32(),
+                })
+            }
+
+            // Emit chunk-local moves directly!
+            let w_end = ch.wall_off.len()
+            for w_i in rw_start..w_end {
+                let off = ch.wall_off[w_i]
+                let cnt = ch.wall_cnt[w_i]
+                let knd = ch.wall_knd[w_i]
+                if cnt < 3u64 { continue }
+                let wf = if knd == MP_WALL_OUTER { cfg.outer_wall_f } else { cfg.inner_wall_f }
+                let sx = ch.wall_rx[off].to_f64() / 1000.0
+                let sy = ch.wall_ry[off].to_f64() / 1000.0
+                let did_r = witp_travel_and_retract(mut ch, cur_x, cur_y, cur_z, sx, sy, lz_mm, cfg, have_pos, li_u32)
+                if did_r {
+                    witp_push_move(mut ch, sx, sy, lz_mm, cfg.retract_mm, cfg.retract_f, MP_UNRETRACT, li_u32)
+                }
+                cur_x = sx; cur_y = sy; cur_z = lz_mm; have_pos = true
+                // Wave 87: `mp_x/mp_y/mp_e` (raw dlen) + `WiMoveRun` — drops mp_z/f/kind/layer (-21 B/move, -47% traffic!).
+                let mp_base = ch.mp_len
+                let mp_need = mp_base + cnt
+                fm1_ensure_f64_len(mut ch.mp_x, mp_need)
+                fm1_ensure_f64_len(mut ch.mp_y, mp_need)
+                fm1_ensure_f64_len(mut ch.mp_e, mp_need)
+                let wrx: [i64] = ch.wall_rx
+                let wry: [i64] = ch.wall_ry
+                let mx_vec = std.mem.take(mut ch.mp_x)
+                let my_vec = std.mem.take(mut ch.mp_y)
+                let me_vec = std.mem.take(mut ch.mp_e)
+                let mpx: [f64] = std.Vec.view_of_mut(mut mx_vec)
+                let mpy: [f64] = std.Vec.view_of_mut(mut my_vec)
+                let mpe: [f64] = std.Vec.view_of_mut(mut me_vec)
+                let out_m: u64 = 0u64
+                if !(mpx.len() >= mp_need && mpy.len() >= mp_need && mpe.len() >= mp_need) {
+                    ch.mp_x = move mx_vec; ch.mp_y = move my_vec; ch.mp_e = move me_vec
+                    for k in 1u64..(cnt + 1u64) {
+                        let kk = if k == cnt { 0u64 } else { k }
+                        let nx = ch.wall_rx[off + kk].to_f64() / 1000.0
+                        let ny = ch.wall_ry[off + kk].to_f64() / 1000.0
+                        let dx = nx - cur_x; let dy = ny - cur_y
+                        let dlen = std.f64.sqrt(dx * dx + dy * dy)
+                        if dlen > 1e-6 {
+                            witp_push_move(mut ch, nx, ny, lz_mm, dlen, wf, knd, li_u32)
+                            cur_x = nx; cur_y = ny
+                        }
+                    }
+                } else {
+                    for k in 1u64..cnt {
+                        let nx = wrx[off + k].to_f64() / 1000.0
+                        let ny = wry[off + k].to_f64() / 1000.0
+                        let dx = nx - cur_x; let dy = ny - cur_y
+                        let dlen = std.f64.sqrt(dx * dx + dy * dy)
+                        if dlen > 1e-6 {
+                            let d = mp_base + out_m
+                            mpx[d] = nx; mpy[d] = ny; mpe[d] = dlen
+                            out_m = out_m + 1u64
+                            cur_x = nx; cur_y = ny
+                        }
+                    }
+                    let nx0 = wrx[off].to_f64() / 1000.0
+                    let ny0 = wry[off].to_f64() / 1000.0
+                    let dx0 = nx0 - cur_x; let dy0 = ny0 - cur_y
+                    let dlen0 = std.f64.sqrt(dx0 * dx0 + dy0 * dy0)
+                    if dlen0 > 1e-6 {
+                        let d = mp_base + out_m
+                        mpx[d] = nx0; mpy[d] = ny0; mpe[d] = dlen0
+                        out_m = out_m + 1u64
+                        cur_x = nx0; cur_y = ny0
+                    }
+                    if out_m > 0u64 { ch.have_moves = true }
+                    ch.mp_len = mp_base + out_m
+                    ch.mp_x = move mx_vec; ch.mp_y = move my_vec; ch.mp_e = move me_vec
+                    witp_append_run(mut ch, mp_base, mp_base + out_m, lz_mm, wf, knd, li_u32)
+                }
+            }
+            let e_end = ch.inf_n
+            // Zero-copy read views: no repeated `Vec` field/len reload per infill segment.
+            let ex0: [i64] = ch.inf_x0
+            let ey0: [i64] = ch.inf_y0
+            let ex1: [i64] = ch.inf_x1
+            let ey1: [i64] = ch.inf_y1
+            for e_i in ri_start..e_end {
+                let ax = ex0[e_i].to_f64() / 1000.0
+                let ay = ey0[e_i].to_f64() / 1000.0
+                let bx = ex1[e_i].to_f64() / 1000.0
+                let by = ey1[e_i].to_f64() / 1000.0
+                let did_r = witp_travel_and_retract(mut ch, cur_x, cur_y, cur_z, ax, ay, lz_mm, cfg, have_pos, li_u32)
+                if did_r {
+                    witp_push_move(mut ch, ax, ay, lz_mm, cfg.retract_mm, cfg.retract_f, MP_UNRETRACT, li_u32)
+                }
+                cur_x = ax; cur_y = ay; cur_z = lz_mm; have_pos = true
+                let dx = bx - ax; let dy = by - ay
+                let dlen = std.f64.sqrt(dx * dx + dy * dy)
+                if dlen > 1e-6 {
+                    witp_push_move(mut ch, bx, by, lz_mm, dlen, inf_feed, inf_kind, li_u32)
+                    cur_x = bx; cur_y = by
+                }
+            }
+        }
+    }
+    ch.last_x = cur_x; ch.last_y = cur_y; ch.last_z = cur_z
+    ch.w_segs = w_segs; ch.i_segs = i_segs
+    ch.walls_ns = walls_ns; ch.infill_ns = infill_ns
+}
+
+fn witp_chunk_count(ch: WiTpChunk) -> u64 {
+    if !ch.have_moves { return 0u64 }
+    if ch.has_seam { ch.seam_n + ch.mp_len - 1u64 } else { ch.mp_len }
+}
+
+fn witp_find_run(runs: [WiMoveRun], j: u64) -> WiMoveRun {
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len() - 1u64
+    let ju = j.to_u32()
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        if runs[mid].hi <= ju { lo = mid + 1u64 } else { hi = mid }
+    }
+    runs[lo]
+}
+
+fn witp_submit_at(mut tp: TpPath, ch: WiTpChunk, idx: u64, e_per_mm: f64, last_f_i: i64) -> i64 {
+    if ch.has_seam {
+        if idx < ch.seam_n {
+            if idx == 0u64 { return tp_direct_submit(mut tp, ch.seam_k0, ch.seam_x0, ch.seam_y0, ch.seam_z0, ch.seam_e0, ch.seam_f0, last_f_i) }
+            if idx == 1u64 { return tp_direct_submit(mut tp, ch.seam_k1, ch.seam_x1, ch.seam_y1, ch.seam_z1, ch.seam_e1, ch.seam_f1, last_f_i) }
+            return tp_direct_submit(mut tp, ch.seam_k2, ch.seam_x2, ch.seam_y2, ch.seam_z2, ch.seam_e2, ch.seam_f2, last_f_i)
+        }
+        let j = idx - ch.seam_n + 1u64
+        let r = witp_find_run(ch.runs.view_of(), j)
+        let ev = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { ch.mp_e[j] * e_per_mm } else { ch.mp_e[j] }
+        return tp_direct_submit(mut tp, r.kind, ch.mp_x[j], ch.mp_y[j], r.z, ev, r.f, last_f_i)
+    }
+    let r = witp_find_run(ch.runs.view_of(), idx)
+    let ev = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { ch.mp_e[idx] * e_per_mm } else { ch.mp_e[idx] }
+    tp_direct_submit(mut tp, r.kind, ch.mp_x[idx], ch.mp_y[idx], r.z, ev, r.f, last_f_i)
+}
+
+fn witp_pos_f_at(ch: WiTpChunk, idx: u64, e_per_mm: f64) -> (u8, f64, f64, f64, f64, f64) {
+    if ch.has_seam {
+        if idx < ch.seam_n {
+            if idx == 0u64 { return (ch.seam_k0, ch.seam_x0, ch.seam_y0, ch.seam_z0, ch.seam_e0, ch.seam_f0) }
+            if idx == 1u64 { return (ch.seam_k1, ch.seam_x1, ch.seam_y1, ch.seam_z1, ch.seam_e1, ch.seam_f1) }
+            return (ch.seam_k2, ch.seam_x2, ch.seam_y2, ch.seam_z2, ch.seam_e2, ch.seam_f2)
+        }
+        let j = idx - ch.seam_n + 1u64
+        let r = witp_find_run(ch.runs.view_of(), j)
+        let ev = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { ch.mp_e[j] * e_per_mm } else { ch.mp_e[j] }
+        return (r.kind, ch.mp_x[j], ch.mp_y[j], r.z, ev, r.f)
+    }
+    let r = witp_find_run(ch.runs.view_of(), idx)
+    let ev = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { ch.mp_e[idx] * e_per_mm } else { ch.mp_e[idx] }
+    (r.kind, ch.mp_x[idx], ch.mp_y[idx], r.z, ev, r.f)
+}
+
+struct WiTpResult {
+    pub wi_idx: u64,
+    pub dts: Vec<f64>,
+}
+
+fn WiTpResult.new(wi_idx: u64) -> WiTpResult {
+    WiTpResult { wi_idx: wi_idx, dts: Vec.new<f64>() }
+}
+
+fn witp_feed_header(mut tp: TpPath) {
+    let hdr: str = "G21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n"
+    tp_feed(mut tp, hdr)
+}
+
+// Submit one chunk's own moves (seam + `WiMoveRun`s) into the lookahead — monomorphic
+// loop without per-move knd/f/fsqrt. Shared by the parallel workers (offset=1) and the
+// sequential direct feed (offset=0). Returns the updated `last_f_i`.
+@inline
+fn witp_submit_chunk(mut tp: TpPath, ch: WiTpChunk, e_per_mm: f64, last_f_in: i64, offset: i64) -> i64 {
+    let last_f_i = last_f_in
+    tp_set_offset(mut tp, offset)
+    let own_from: u64 = 0u64
+    if ch.has_seam {
+        if ch.seam_n > 0u64 { last_f_i = tp_direct_submit(mut tp, ch.seam_k0, ch.seam_x0, ch.seam_y0, ch.seam_z0, ch.seam_e0, ch.seam_f0, last_f_i) }
+        if ch.seam_n > 1u64 { last_f_i = tp_direct_submit(mut tp, ch.seam_k1, ch.seam_x1, ch.seam_y1, ch.seam_z1, ch.seam_e1, ch.seam_f1, last_f_i) }
+        if ch.seam_n > 2u64 { last_f_i = tp_direct_submit(mut tp, ch.seam_k2, ch.seam_x2, ch.seam_y2, ch.seam_z2, ch.seam_e2, ch.seam_f2, last_f_i) }
+        own_from = 1u64
+    }
+    let mp_x: [f64] = ch.mp_x.view_of()
+    let mp_y: [f64] = ch.mp_y.view_of()
+    let mp_e: [f64] = ch.mp_e.view_of()
+    let runs_ro: [WiMoveRun] = ch.runs.view_of()
+    let n_runs = runs_ro.len()
+    // `tp.limits` is immutable for the lifetime of a `TpPath` (`tp_set_feed` only
+    // writes `tp.speed`), so these two loads are run-loop invariant.
+    let lim_max_v = tp.limits.max_velocity
+    let lim_max_a = tp.limits.max_accel
+    for ri in 0u64..n_runs {
+        let r = runs_ro[ri]
+        let lo = r.lo.to_u64()
+        if lo < own_from { lo = own_from }
+        let hi = r.hi.to_u64()
+        if hi <= lo { continue }
+        let f_i = r.f.to_i64()
+        if f_i != last_f_i {
+            tp_set_feed(mut tp, f_i.to_f64())
+            last_f_i = f_i
+        }
+        let rk = r.kind
+        let rz = r.z
+        if rk >= MP_WALL_OUTER && rk <= MP_INFILL {
+            if tp.cmd2 == rz && tp.extrude_factor == 1.0 &&
+               tp.last0 == tp.cmd0 && tp.last1 == tp.cmd1 && tp.last2 == tp.cmd2 && tp.last3 == tp.cmd3 {
+                let vel = if tp.speed < lim_max_v { tp.speed } else { lim_max_v }
+                if vel >= 1e-100 && vel <= 1e100 &&
+                   lim_max_v > 0.0 && lim_max_v <= TP_F32_MAX &&
+                   lim_max_a > 0.0 && lim_max_a <= TP_F32_MAX &&
+                   std.f64.abs(rz) <= TP_F32_MAX &&
+                   vel.to_f32() > 0.0f32 && vel <= TP_F32_MAX * lim_max_a &&
+                   e_per_mm >= 0.0 {
+                    for idx in lo..hi {
+                        let dlen = mp_e[idx]
+                        let e_inc = std.f64.round((dlen * e_per_mm) * 100000.0) / 100000.0
+                        tp_submit_move_planar_fast(mut tp, mp_x[idx], mp_y[idx], rz, e_inc, dlen, vel, offset)
+                    }
+                } else {
+                    let spd = tp.speed
+                    for idx in lo..hi {
+                        let dlen = mp_e[idx]
+                        let e_inc = std.f64.round((dlen * e_per_mm) * 100000.0) / 100000.0
+                        tp_submit_move_planar_d(mut tp, mp_x[idx], mp_y[idx], rz, e_inc, dlen, spd, offset)
+                    }
+                }
+            } else {
+                for idx in lo..hi {
+                    last_f_i = tp_direct_submit(mut tp, rk, mp_x[idx], mp_y[idx], rz, mp_e[idx] * e_per_mm, r.f, last_f_i)
+                }
+            }
+        } else {
+            for idx in lo..hi {
+                last_f_i = tp_direct_submit(mut tp, rk, mp_x[idx], mp_y[idx], rz, mp_e[idx], r.f, last_f_i)
+            }
+        }
+    }
+    last_f_i
+}
+
+fn witp_tp_worker(chunks: [WiTpChunk], n_c: u64, e_per_mm: f64, mut res: WiTpResult) {
+    let ci = res.wi_idx
+    let ch = chunks[ci]
+    let own_n = witp_chunk_count(ch)
+    if own_n == 0u64 { return }
+    res.dts.clear()
+    res.dts.reserve(own_n)
+
+    let tp = TpPath.new(64u64, TpLimits.default(), false, false)
+    witp_feed_header(mut tp)
+    tp.dt_log_on = true
+    tp.dt_log = std.mem.take(mut res.dts)
+    let last_f_i: i64 = -1i64
+
+    // Warm-up from previous nonempty chunk(s).
+    let wu_moves: u64 = 0u64
+    let wu_t: f64 = 0.0
+    let wu_start_ci = ci
+    let wu_start_idx: u64 = 0u64
+    let pci = ci
+    while pci > 0u64 && wu_moves < 2048u64 {
+        pci = pci - 1u64
+        let pch = chunks[pci]
+        let pn = witp_chunk_count(pch)
+        if pn == 0u64 { continue }
+        wu_start_ci = pci
+        // Hoisted chunk views + descending run cursor: warm-up visits every index
+        // once from `pn - 1` down to 0, so `witp_pos_f_at`'s per-move `WiTpChunk`
+        // copy and binary search are replaced by an amortized O(1) cursor step on
+        // the (contiguous, ascending) `WiMoveRun`s. Values are identical to
+        // `witp_pos_f_at` for each index.
+        let px: [f64] = pch.mp_x.view_of()
+        let py: [f64] = pch.mp_y.view_of()
+        let pe: [f64] = pch.mp_e.view_of()
+        let pruns: [WiMoveRun] = pch.runs.view_of()
+        let pri: u64 = pruns.len() - 1u64
+        let p_seam = pch.has_seam
+        let p_sn = pch.seam_n
+        let idx = pn
+        let mv = witp_pos_f_at(pch, pn - 1u64, e_per_mm)
+        while idx > 0u64 {
+            idx = idx - 1u64
+            if idx > 0u64 {
+                let k = idx - 1u64
+                let pm_k: u8 = 0u8
+                let pm_x: f64 = 0.0
+                let pm_y: f64 = 0.0
+                let pm_z: f64 = 0.0
+                let pm_e: f64 = 0.0
+                let pm_f: f64 = 0.0
+                if p_seam && k < p_sn {
+                    if k == 0u64 {
+                        pm_k = pch.seam_k0; pm_x = pch.seam_x0; pm_y = pch.seam_y0
+                        pm_z = pch.seam_z0; pm_e = pch.seam_e0; pm_f = pch.seam_f0
+                    } else if k == 1u64 {
+                        pm_k = pch.seam_k1; pm_x = pch.seam_x1; pm_y = pch.seam_y1
+                        pm_z = pch.seam_z1; pm_e = pch.seam_e1; pm_f = pch.seam_f1
+                    } else {
+                        pm_k = pch.seam_k2; pm_x = pch.seam_x2; pm_y = pch.seam_y2
+                        pm_z = pch.seam_z2; pm_e = pch.seam_e2; pm_f = pch.seam_f2
+                    }
+                } else {
+                    let j = if p_seam { k - p_sn + 1u64 } else { k }
+                    let ju = j.to_u32()
+                    while pri > 0u64 && pruns[pri].lo > ju { pri = pri - 1u64 }
+                    let r = pruns[pri]
+                    pm_k = r.kind; pm_x = px[j]; pm_y = py[j]; pm_z = r.z
+                    pm_e = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { pe[j] * e_per_mm } else { pe[j] }
+                    pm_f = r.f
+                }
+                let dist = if mv.0 == MP_RETRACT || mv.0 == MP_UNRETRACT {
+                    std.f64.abs(mv.4)
+                } else {
+                    let dx = mv.1 - pm_x; let dy = mv.2 - pm_y; let dz = mv.3 - pm_z
+                    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                }
+                let spd = if mv.5 > 0.0 { mv.5 / 60.0 } else { 25.0 }
+                wu_t = wu_t + dist / spd
+                mv = (pm_k, pm_x, pm_y, pm_z, pm_e, pm_f)
+            }
+            wu_moves = wu_moves + 1u64
+            wu_start_idx = idx
+            if (wu_moves >= 64u64 && wu_t >= 0.30) || wu_moves >= 2048u64 { break }
+        }
+        if wu_moves >= 64u64 && wu_t >= 0.30 { break }
+    }
+
+    tp_set_offset(mut tp, 0i64)
+    if wu_start_ci < ci {
+        if wu_start_idx > 0u64 {
+            let pm = witp_pos_f_at(chunks[wu_start_ci], wu_start_idx - 1u64, e_per_mm)
+            last_f_i = tp_anchor_pos(mut tp, pm.1, pm.2, pm.3, pm.5)
+        } else if wu_start_ci > 0u64 {
+            let bci = wu_start_ci
+            while bci > 0u64 {
+                bci = bci - 1u64
+                let bn = witp_chunk_count(chunks[bci])
+                if bn > 0u64 {
+                    let pm = witp_pos_f_at(chunks[bci], bn - 1u64, e_per_mm)
+                    last_f_i = tp_anchor_pos(mut tp, pm.1, pm.2, pm.3, pm.5)
+                    break
+                }
+            }
+        }
+        for kc in wu_start_ci..ci {
+            let pn = witp_chunk_count(chunks[kc])
+            if pn == 0u64 { continue }
+            let lo = if kc == wu_start_ci { wu_start_idx } else { 0u64 }
+            for idx in lo..pn {
+                last_f_i = witp_submit_at(mut tp, chunks[kc], idx, e_per_mm, last_f_i)
+            }
+        }
+    }
+
+    // Own moves (offset=1).
+    last_f_i = witp_submit_chunk(mut tp, ch, e_per_mm, last_f_i, 1i64)
+
+    // Tail overlap (offset=0).
+    tp_set_offset(mut tp, 0i64)
+    let tl_moves: u64 = 0u64
+    let tl_t: f64 = 0.0
+    let lx = ch.last_x; let ly = ch.last_y; let lz = ch.last_z
+    let nci = ci + 1u64
+    while nci < n_c && tl_moves < 2048u64 {
+        let nch = chunks[nci]
+        let nn = witp_chunk_count(nch)
+        if nn > 0u64 {
+            // Hoisted chunk views + ascending run cursor: tail moves are read once
+            // in order, replacing `witp_pos_f_at`'s per-move `WiTpChunk` copy and
+            // binary search with an amortized O(1) cursor step. Values match
+            // `witp_pos_f_at` for each index.
+            let nx: [f64] = nch.mp_x.view_of()
+            let ny: [f64] = nch.mp_y.view_of()
+            let ne: [f64] = nch.mp_e.view_of()
+            let nruns: [WiMoveRun] = nch.runs.view_of()
+            let nrun_n = nruns.len()
+            let n_seam = nch.has_seam
+            let n_sn = nch.seam_n
+            let ri: u64 = 0u64
+            for idx in 0u64..nn {
+                let mv_k: u8 = 0u8
+                let mv_x: f64 = 0.0
+                let mv_y: f64 = 0.0
+                let mv_z: f64 = 0.0
+                let mv_e: f64 = 0.0
+                let mv_f: f64 = 0.0
+                if n_seam && idx < n_sn {
+                    if idx == 0u64 {
+                        mv_k = nch.seam_k0; mv_x = nch.seam_x0; mv_y = nch.seam_y0
+                        mv_z = nch.seam_z0; mv_e = nch.seam_e0; mv_f = nch.seam_f0
+                    } else if idx == 1u64 {
+                        mv_k = nch.seam_k1; mv_x = nch.seam_x1; mv_y = nch.seam_y1
+                        mv_z = nch.seam_z1; mv_e = nch.seam_e1; mv_f = nch.seam_f1
+                    } else {
+                        mv_k = nch.seam_k2; mv_x = nch.seam_x2; mv_y = nch.seam_y2
+                        mv_z = nch.seam_z2; mv_e = nch.seam_e2; mv_f = nch.seam_f2
+                    }
+                } else {
+                    let j = if n_seam { idx - n_sn + 1u64 } else { idx }
+                    let ju = j.to_u32()
+                    while ri + 1u64 < nrun_n && nruns[ri].hi <= ju { ri = ri + 1u64 }
+                    let r = nruns[ri]
+                    mv_k = r.kind; mv_x = nx[j]; mv_y = ny[j]; mv_z = r.z
+                    mv_e = if r.kind >= MP_WALL_OUTER && r.kind <= MP_INFILL { ne[j] * e_per_mm } else { ne[j] }
+                    mv_f = r.f
+                }
+                last_f_i = tp_direct_submit(mut tp, mv_k, mv_x, mv_y, mv_z, mv_e, mv_f, last_f_i)
+                let dist = if mv_k == MP_RETRACT || mv_k == MP_UNRETRACT {
+                    std.f64.abs(mv_e)
+                } else {
+                    let dx = mv_x - lx; let dy = mv_y - ly; let dz = mv_z - lz
+                    lx = mv_x; ly = mv_y; lz = mv_z
+                    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+                }
+                let spd = if mv_f > 0.0 { mv_f / 60.0 } else { 25.0 }
+                tl_t = tl_t + dist / spd
+                tl_moves = tl_moves + 1u64
+                if (tl_moves >= 64u64 && tl_t >= 0.30) || tl_moves >= 2048u64 { break }
+            }
+        }
+        if tl_moves >= 64u64 && tl_t >= 0.30 { break }
+        nci = nci + 1u64
+    }
+
+    tp_finish(mut tp)
+    res.dts = std.mem.take(mut tp.dt_log)
+}
+
+// Parallel walls/infill/motion + parallel (overlapped) lookahead.
+pub fn run_wi_tp_stream_par(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb: RbResult,
+    cfg: SliceConfig,
+    threads: u64,
+    no_hash: bool,
+    mut pool: WiTpPool,
+    mut mp: MotionPlan,
+    mut tp_out: TpPath,
+) -> (f64, f64, f64, f64) needs { std.sys.Clock, std.tasks.Tasks } {
+    run_wi_tp_stream_par_impl(layer_z_um, vert_x, vert_y, path_v_offset, path_v_count, path_vidx, rb, cfg, threads, no_hash, false, mut pool, mut mp, mut tp_out)
+}
+
+// Parallel walls/infill/motion + one sequential lookahead fed straight from the chunks.
+// `tp_out` must be a fresh `TpPath` with move/deposit recording off (planar fast path).
+pub fn run_wi_direct_stream_par(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb: RbResult,
+    cfg: SliceConfig,
+    threads: u64,
+    no_hash: bool,
+    mut pool: WiTpPool,
+    mut mp: MotionPlan,
+    mut tp_out: TpPath,
+) -> (f64, f64, f64, f64) needs { std.sys.Clock, std.tasks.Tasks } {
+    run_wi_tp_stream_par_impl(layer_z_um, vert_x, vert_y, path_v_offset, path_v_count, path_vidx, rb, cfg, threads, no_hash, true, mut pool, mut mp, mut tp_out)
+}
+
+@overflow(wrap)
+fn run_wi_tp_stream_par_impl(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb: RbResult,
+    cfg: SliceConfig,
+    threads: u64,
+    no_hash: bool,
+    direct_seq: bool,
+    mut pool: WiTpPool,
+    mut mp: MotionPlan,
+    mut tp_out: TpPath,
+) -> (f64, f64, f64, f64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let n_layers = rb.layers.len()
+    let sqrt2 = 1.41421356237309504880
+    let solid_step_u = std.f64.round(cfg.line_width_um.to_f64() * sqrt2).to_i64()
+    let sparse_step_u = std.f64.round(cfg.infill_step_um.to_f64() * sqrt2).to_i64()
+    if solid_step_u < 100i64 { solid_step_u = 100i64 }
+    if sparse_step_u < solid_step_u { sparse_step_u = solid_step_u }
+    let pi = 3.14159265358979323846
+    let r_fil = 0.5 * cfg.filament_diam_mm
+    let fil_area = pi * r_fil * r_fil
+    let e_per_mm = (cfg.line_width_um.to_f64() * 0.001 * cfg.layer_height_um.to_f64() * 0.001) / fil_area
+
+    let n_chunks = threads * 4u64
+    if n_chunks > n_layers { n_chunks = n_layers }
+    if n_chunks == 0u64 { return (0.0, 0.0, 0.0, 0.0) }
+    let chunks = std.mem.take(mut pool.chunks)
+    for ci in 0u64..n_chunks {
+        let lo_l = (ci * n_layers) / n_chunks
+        let hi_l = ((ci + 1u64) * n_layers) / n_chunks
+        if ci < chunks.len() {
+            chunks[ci].lo_l = lo_l
+            chunks[ci].hi_l = hi_l
+            chunks[ci].mp_len = 0u64
+            chunks[ci].runs.clear()
+            chunks[ci].first_x = 0.0; chunks[ci].first_y = 0.0; chunks[ci].first_z = 0.0
+            chunks[ci].wall_rx.clear(); chunks[ci].wall_ry.clear()
+            chunks[ci].wall_off.clear(); chunks[ci].wall_cnt.clear(); chunks[ci].wall_knd.clear()
+            chunks[ci].inf_x0.clear(); chunks[ci].inf_y0.clear()
+            chunks[ci].inf_x1.clear(); chunks[ci].inf_y1.clear()
+            chunks[ci].inf_n = 0u64
+            chunks[ci].regs.clear()
+            chunks[ci].has_seam = false; chunks[ci].seam_n = 0u64; chunks[ci].seam_layer = 0u32
+            chunks[ci].have_moves = false
+            chunks[ci].last_x = 0.0; chunks[ci].last_y = 0.0; chunks[ci].last_z = 0.0
+            chunks[ci].w_segs = 0u64; chunks[ci].i_segs = 0u64
+            chunks[ci].walls_ns = 0u64; chunks[ci].infill_ns = 0u64
+        } else {
+            chunks.push(WiTpChunk.new(lo_l, hi_l))
+        }
+    }
+
+    let lz_ro: [i64] = layer_z_um
+    let vx_ro: [i64] = vert_x; let vy_ro: [i64] = vert_y
+    let pvo_ro: [u32] = path_v_offset; let pvc_ro: [u32] = path_v_count; let pv_ro: [u32] = path_vidx
+    let rl_ro: [RbLayer] = rb.layers; let rr_ro: [RbRegion] = rb.regions
+    let rc_ro: [RbContour] = rb.contours; let ri_ro: [u32] = rb.region_contour_indices
+    let cs_mut: [WiTpChunk] = std.Vec.slice_mut(mut chunks, 0u64, n_chunks)
+    std.tasks.par_for_chunks_mut(mut cs_mut, 1u64, |_idx, mut sub| {
+        if sub.len() == 0u64 { return }
+        witp_run_chunk(lz_ro, vx_ro, vy_ro, pvo_ro, pvc_ro, pv_ro, rl_ro, rr_ro, rc_ro, ri_ro, n_layers, cfg, solid_step_u, sparse_step_u, e_per_mm, no_hash, mut sub[0])
+    })
+
+    // Tiny metadata/seam pass (and optional FNV-1a wall/infill hashes).
+    let tm0 = std.perf.now_ns()
+    let wall_h = FNV_OFFSET
+    let inf_h = FNV_OFFSET
+    let w_segs: u64 = 0u64
+    let i_segs: u64 = 0u64
+    let max_w_ns: u64 = 0u64
+    let max_i_ns: u64 = 0u64
+    let have_pos = false
+    let cur_x: f64 = 0.0; let cur_y: f64 = 0.0; let cur_z: f64 = 0.0
+
+    for ci in 0u64..n_chunks {
+        let ch = chunks[ci]
+        if ch.walls_ns > max_w_ns { max_w_ns = ch.walls_ns }
+        if ch.infill_ns > max_i_ns { max_i_ns = ch.infill_ns }
+        w_segs = w_segs + ch.w_segs
+        i_segs = i_segs + ch.i_segs
+        if !no_hash {
+            let w_pos: u64 = 0u64
+            let i_pos: u64 = 0u64
+            let nr = ch.regs.len()
+            for r_i in 0u64..nr {
+                let rr = ch.regs[r_i]
+                let nw = rr.w_cnt.to_u64()
+                for wk in 0u64..nw {
+                    let wi = w_pos + wk
+                    let off = ch.wall_off[wi]; let cnt = ch.wall_cnt[wi]; let knd = ch.wall_knd[wi]
+                    for k in 0u64..cnt {
+                        wall_h = wi_hash_pt(wall_h, ch.wall_rx[off + k], ch.wall_ry[off + k], knd)
+                    }
+                }
+                w_pos = w_pos + nw
+                let ne = rr.i_cnt.to_u64()
+                for ek in 0u64..ne {
+                    let ei = i_pos + ek
+                    inf_h = wi_hash_pt(inf_h, ch.inf_x0[ei], ch.inf_y0[ei], rr.inf_kind)
+                    inf_h = wi_hash_pt(inf_h, ch.inf_x1[ei], ch.inf_y1[ei], rr.inf_kind)
+                }
+                i_pos = i_pos + ne
+            }
+        }
+        if !ch.have_moves { continue }
+        if have_pos {
+            let sx = ch.first_x; let sy = ch.first_y; let sz = ch.first_z
+            let dx = sx - cur_x; let dy = sy - cur_y
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            let sn: u64 = 0u64
+            let retracted = dist > cfg.retract_min_travel_mm
+            chunks[ci].has_seam = true
+            if retracted {
+                chunks[ci].seam_x0 = cur_x; chunks[ci].seam_y0 = cur_y; chunks[ci].seam_z0 = cur_z
+                chunks[ci].seam_e0 = -cfg.retract_mm; chunks[ci].seam_f0 = cfg.retract_f; chunks[ci].seam_k0 = MP_RETRACT
+                sn = 1u64
+            }
+            if dist > 1e-4 || std.f64.abs(sz - cur_z) > 1e-4 {
+                if sn == 0u64 {
+                    chunks[ci].seam_x0 = sx; chunks[ci].seam_y0 = sy; chunks[ci].seam_z0 = sz
+                    chunks[ci].seam_e0 = 0.0; chunks[ci].seam_f0 = cfg.travel_f; chunks[ci].seam_k0 = MP_TRAVEL
+                } else {
+                    chunks[ci].seam_x1 = sx; chunks[ci].seam_y1 = sy; chunks[ci].seam_z1 = sz
+                    chunks[ci].seam_e1 = 0.0; chunks[ci].seam_f1 = cfg.travel_f; chunks[ci].seam_k1 = MP_TRAVEL
+                }
+                sn = sn + 1u64
+            }
+            if retracted {
+                if sn == 1u64 {
+                    chunks[ci].seam_x1 = sx; chunks[ci].seam_y1 = sy; chunks[ci].seam_z1 = sz
+                    chunks[ci].seam_e1 = cfg.retract_mm; chunks[ci].seam_f1 = cfg.retract_f; chunks[ci].seam_k1 = MP_UNRETRACT
+                } else {
+                    chunks[ci].seam_x2 = sx; chunks[ci].seam_y2 = sy; chunks[ci].seam_z2 = sz
+                    chunks[ci].seam_e2 = cfg.retract_mm; chunks[ci].seam_f2 = cfg.retract_f; chunks[ci].seam_k2 = MP_UNRETRACT
+                }
+                sn = sn + 1u64
+            }
+            chunks[ci].seam_n = sn
+        }
+        cur_x = chunks[ci].last_x; cur_y = chunks[ci].last_y; cur_z = chunks[ci].last_z
+        have_pos = true
+    }
+    let tm1 = std.perf.now_ns()
+
+    if direct_seq {
+        // Sequential Klipper lookahead directly over WiTpChunks (ZERO flat copy!).
+        witp_feed_header(mut tp_out)
+        let last_f_i: i64 = -1i64
+        for ci in 0u64..n_chunks {
+            if !chunks[ci].have_moves { continue }
+            last_f_i = witp_submit_chunk(mut tp_out, chunks[ci], e_per_mm, last_f_i, 0i64)
+        }
+        tp_finish(mut tp_out)
+    } else {
+        // Parallel Klipper lookahead directly over WiTpChunks (ZERO flat copy!).
+        let results = std.mem.take(mut pool.results)
+        for ci in 0u64..n_chunks {
+            if ci < results.len() {
+                results[ci].wi_idx = ci
+                results[ci].dts.clear()
+            } else {
+                results.push(WiTpResult.new(ci))
+            }
+        }
+        let cs_ro: [WiTpChunk] = chunks
+        let rs_mut: [WiTpResult] = std.Vec.slice_mut(mut results, 0u64, n_chunks)
+        std.tasks.par_for_chunks_mut(mut rs_mut, 1u64, |_idx, mut sub| {
+            if sub.len() == 0u64 { return }
+            witp_tp_worker(cs_ro, n_chunks, e_per_mm, mut sub[0])
+        })
+
+        let cursor_t: f64 = 0.0
+        let tot_mv: u64 = 0u64
+        for ci in 0u64..n_chunks {
+            let dts: [f64] = results[ci].dts
+            let dn = dts.len()
+            tot_mv = tot_mv + dn
+            for i in 0u64..dn {
+                cursor_t = cursor_t + dts[i]
+            }
+        }
+        tp_out.count = tot_mv
+        tp_out.cursor_time = cursor_t
+        pool.results = move results
+    }
+    let tm2 = std.perf.now_ns()
+    pool.chunks = move chunks
+
+    mp.wall_hash = wall_h
+    mp.infill_hash = inf_h
+    mp.wall_segs = w_segs
+    mp.infill_segs = i_segs
+    (max_w_ns.to_f64() / 1000.0, max_i_ns.to_f64() / 1000.0, (tm1 - tm0).to_f64() / 1000.0, (tm2 - tm1).to_f64() / 1000.0)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy parallel G-code: WiTpChunk + WiMoveRun -> bytes (no flat MotionPlan).
+// ---------------------------------------------------------------------------
+
+struct GcStreamChunk {
+    pub bytes: Vec<u8>,
+    pub cmds: u64,
+    pub is_first: bool,
+    pub is_last: bool,
+    pub layer_count: u32,
+    pub min_x_mm: f64,
+    pub min_y_mm: f64,
+    pub max_x_mm: f64,
+    pub max_y_mm: f64,
+    // Formatter state: entry values from the stitch, advanced in place while emitting.
+    pub last_layer: u32,
+    pub last_kind: u8,
+    pub last_f_i: i64,
+    pub last_z_um: i64,
+    pub fan_on: bool,
+    pub wi_idx: u64,
+}
+
+// Extrusion bounding box, matching `wi_generate_motion_plan_par`. Each extrusion run is
+// widened by the move before it, which sits at the segment start (infill `ax/ay`). Wall
+// starts are covered too: the loop closes on them.
+@overflow(wrap)
+fn witp_chunk_box(mut ch: WiTpChunk) {
+    let have_box = false
+    let min_xm: f64 = 0.0; let min_ym: f64 = 0.0
+    let max_xm: f64 = 0.0; let max_ym: f64 = 0.0
+    let mp_x: [f64] = ch.mp_x.view_of()
+    let mp_y: [f64] = ch.mp_y.view_of()
+    let runs_ro: [WiMoveRun] = ch.runs.view_of()
+    let n_runs = runs_ro.len()
+    for ri in 0u64..n_runs {
+        let r = runs_ro[ri]
+        if r.kind < MP_WALL_OUTER || r.kind > MP_INFILL { continue }
+        let lo = r.lo.to_u64()
+        let hi = r.hi.to_u64()
+        if lo > 0u64 { lo = lo - 1u64 }
+        if !have_box {
+            min_xm = mp_x[lo]; max_xm = min_xm
+            min_ym = mp_y[lo]; max_ym = min_ym
+            have_box = true
+        }
+        for idx in lo..hi {
+            let x = mp_x[idx]; let y = mp_y[idx]
+            if x < min_xm { min_xm = x } else if x > max_xm { max_xm = x }
+            if y < min_ym { min_ym = y } else if y > max_ym { max_ym = y }
+        }
+    }
+    ch.have_box = have_box
+    ch.min_xm = min_xm; ch.min_ym = min_ym
+    ch.max_xm = max_xm; ch.max_ym = max_ym
+}
+
+// `;LAYER:` / `M106` / `;TYPE:` prefix for a move (or a whole run). Returns the new `ln`.
+@overflow(wrap)
+@inline(always)
+fn gc_wi_prefix(mut gc: GcStreamChunk, mut line: [u8; 1024], ln0: u64, knd: u8, li: u32, d2: [u8]) -> u64 {
+    let ln = ln0
+    if knd != MP_RETRACT && knd != MP_TRAVEL && li != gc.last_layer {
+        gc.last_layer = li
+        ln = ln + gc_buf_str(mut line, ln, ";LAYER:")
+        ln = ln + gc_buf_u64(mut line, ln, li.to_u64(), d2)
+        ln = ln + gc_buf_str(mut line, ln, "\nSET_PRINT_STATS_INFO CURRENT_LAYER=")
+        ln = ln + gc_buf_u64(mut line, ln, li.to_u64() + 1u64, d2)
+        line[ln] = 10u8; ln = ln + 1u64
+        gc.cmds = gc.cmds + 1u64
+        if !gc.fan_on && li >= 1u32 {
+            gc.fan_on = true
+            ln = ln + gc_buf_str(mut line, ln, "M106 S255\n")
+            gc.cmds = gc.cmds + 1u64
+        }
+    }
+    if knd != gc.last_kind {
+        gc.last_kind = knd
+        if knd == MP_WALL_OUTER { ln = ln + gc_buf_str(mut line, ln, ";TYPE:Outer wall\n") }
+        else if knd == MP_WALL_INNER { ln = ln + gc_buf_str(mut line, ln, ";TYPE:Inner wall\n") }
+        else if knd == MP_SKIN { ln = ln + gc_buf_str(mut line, ln, ";TYPE:Top surface\n") }
+        else if knd == MP_INFILL { ln = ln + gc_buf_str(mut line, ln, ";TYPE:Internal infill\n") }
+    }
+    ln
+}
+
+// One move with conditional Z/F. `e` is final filament mm. Returns the new `ln`.
+@overflow(wrap)
+@inline(always)
+fn gc_wi_move(
+    mut gc: GcStreamChunk, mut line: [u8; 1024], ln0: u64,
+    knd: u8, x: f64, y: f64, z: f64, z_um: i64, e: f64, f_i: i64, d2: [u8],
+) -> u64 {
+    let ln = ln0
+    if knd == MP_RETRACT || knd == MP_UNRETRACT {
+        line[ln] = 71u8; line[ln + 1u64] = 49u8; line[ln + 2u64] = 32u8; line[ln + 3u64] = 69u8; ln = ln + 4u64
+        ln = ln + gc_buf_fixed5(mut line, ln, e, d2)
+    } else {
+        line[ln] = 71u8
+        line[ln + 1u64] = if knd == MP_TRAVEL { 48u8 } else { 49u8 }
+        line[ln + 2u64] = 32u8; line[ln + 3u64] = 88u8; ln = ln + 4u64
+        ln = ln + gc_buf_fixed3(mut line, ln, x, d2)
+        line[ln] = 32u8; line[ln + 1u64] = 89u8; ln = ln + 2u64
+        ln = ln + gc_buf_fixed3(mut line, ln, y, d2)
+        if z_um != gc.last_z_um {
+            line[ln] = 32u8; line[ln + 1u64] = 90u8; ln = ln + 2u64
+            ln = ln + gc_buf_fixed3(mut line, ln, z, d2)
+            gc.last_z_um = z_um
+        }
+        if knd != MP_TRAVEL {
+            line[ln] = 32u8; line[ln + 1u64] = 69u8; ln = ln + 2u64
+            ln = ln + gc_buf_fixed5(mut line, ln, e, d2)
+        }
+    }
+    if f_i != gc.last_f_i {
+        line[ln] = 32u8; line[ln + 1u64] = 70u8; ln = ln + 2u64
+        ln = ln + gc_buf_u64(mut line, ln, f_i.to_u64(), d2)
+        gc.last_f_i = f_i
+    }
+    line[ln] = 10u8
+    gc.cmds = gc.cmds + 1u64
+    ln + 1u64
+}
+
+@overflow(wrap)
+fn gc_emit_wi_chunk(ch: WiTpChunk, e_per_mm: f64, mut gc: GcStreamChunk) {
+    gc.cmds = 0u64
+    if !ch.have_moves && !gc.is_first && !gc.is_last { return }
+    let ob = std.bytes.Bytes.with_capacity(witp_chunk_count(ch) * 32u64 + 512u64)
+    let line = [0u8; 1024]
+    let d2_str = gc_digits2()
+    let d2_arr = [0u8; 200]
+    for k in 0u64..200u64 { d2_arr[k] = d2_str.byte(k) }
+    let d2: [u8] = d2_arr[0u64..200u64]
+    let ln: u64 = 0u64
+
+    if gc.is_first {
+        ln = ln + gc_buf_str(mut line, ln, "; hw_slicer klipper\nSET_PRINT_STATS_INFO TOTAL_LAYER=")
+        ln = ln + gc_buf_u64(mut line, ln, gc.layer_count.to_u64(), d2)
+        ln = ln + gc_buf_str(mut line, ln, "\nSTART_PRINT EXTRUDER_TEMP=215 BED_TEMP=60 X0=")
+        ln = ln + gc_buf_fixed3(mut line, ln, gc.min_x_mm, d2)
+        ln = ln + gc_buf_str(mut line, ln, " Y0=")
+        ln = ln + gc_buf_fixed3(mut line, ln, gc.min_y_mm, d2)
+        ln = ln + gc_buf_str(mut line, ln, " X1=")
+        ln = ln + gc_buf_fixed3(mut line, ln, gc.max_x_mm, d2)
+        ln = ln + gc_buf_str(mut line, ln, " Y1=")
+        ln = ln + gc_buf_fixed3(mut line, ln, gc.max_y_mm, d2)
+        line[ln] = 10u8; ln = ln + 1u64
+        ln = ln + gc_buf_str(mut line, ln, "G21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n")
+        let svh: [u8] = line[0u64..ln]; ob.push_bytes(svh); ln = 0u64
+        gc.cmds = gc.cmds + 7u64
+    }
+
+    // Seam moves replace the chunk-local move 0.
+    let own_from: u64 = 0u64
+    if ch.has_seam {
+        own_from = 1u64
+        for s in 0u64..ch.seam_n {
+            let mv = witp_pos_f_at(ch, s, e_per_mm)
+            ln = gc_wi_prefix(mut gc, mut line, ln, mv.0, ch.seam_layer, d2)
+            let z_um = std.f64.round(mv.3 * 1000.0).to_i64()
+            let f_i = std.f64.round(mv.5).to_i64()
+            ln = gc_wi_move(mut gc, mut line, ln, mv.0, mv.1, mv.2, mv.3, z_um, mv.4, f_i, d2)
+            if ln >= 864u64 {
+                let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64
+            }
+        }
+    }
+
+    let mp_x: [f64] = ch.mp_x.view_of()
+    let mp_y: [f64] = ch.mp_y.view_of()
+    let mp_e: [f64] = ch.mp_e.view_of()
+    let runs_ro: [WiMoveRun] = ch.runs.view_of()
+    let n_runs = runs_ro.len()
+    for ri in 0u64..n_runs {
+        let r = runs_ro[ri]
+        let lo = r.lo.to_u64()
+        if lo < own_from { lo = own_from }
+        let hi = r.hi.to_u64()
+        if hi <= lo { continue }
+        let rk = r.kind
+        let rz = r.z
+        let f_i = std.f64.round(r.f).to_i64()
+        let z_um = std.f64.round(rz * 1000.0).to_i64()
+        ln = gc_wi_prefix(mut gc, mut line, ln, rk, r.layer, d2)
+        if rk >= MP_WALL_OUTER && rk <= MP_INFILL {
+            // `mp_e` is the raw segment length here. Only the first move can need Z/F.
+            ln = gc_wi_move(mut gc, mut line, ln, rk, mp_x[lo], mp_y[lo], rz, z_um, mp_e[lo] * e_per_mm, f_i, d2)
+            if ln >= 864u64 {
+                let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64
+            }
+            for idx in (lo + 1u64)..hi {
+                line[ln] = 71u8; line[ln + 1u64] = 49u8; line[ln + 2u64] = 32u8; line[ln + 3u64] = 88u8; ln = ln + 4u64
+                ln = ln + gc_buf_fixed3(mut line, ln, mp_x[idx], d2)
+                line[ln] = 32u8; line[ln + 1u64] = 89u8; ln = ln + 2u64
+                ln = ln + gc_buf_fixed3(mut line, ln, mp_y[idx], d2)
+                line[ln] = 32u8; line[ln + 1u64] = 69u8; ln = ln + 2u64
+                ln = ln + gc_buf_fixed5(mut line, ln, mp_e[idx] * e_per_mm, d2)
+                line[ln] = 10u8; ln = ln + 1u64
+                if ln >= 864u64 {
+                    let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64
+                }
+            }
+            gc.cmds = gc.cmds + (hi - lo - 1u64)
+        } else {
+            for idx in lo..hi {
+                ln = gc_wi_move(mut gc, mut line, ln, rk, mp_x[idx], mp_y[idx], rz, z_um, mp_e[idx], f_i, d2)
+                if ln >= 864u64 {
+                    let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64
+                }
+            }
+        }
+    }
+
+    if gc.is_last {
+        ln = ln + gc_buf_str(mut line, ln, "END_PRINT\n")
+        gc.cmds = gc.cmds + 1u64
+    }
+    if ln > 0u64 {
+        let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv)
+    }
+    gc.bytes = std.bytes.Bytes.into_vec(move ob)
+}
+
+// FNV-1a over a byte slice, 8x loop-unrolled but strictly sequential: XOR does not
+// distribute over wraparound multiplication, so no parallel-lane/affine trick is valid.
+// Byte order and wraparound arithmetic are identical to the scalar loop (0-ULP).
+@overflow(wrap)
+@inline(always)
+fn gc_fnv1a_8x(bs: [u8], h0: u64) -> u64 {
+    let h = h0
+    let p = FNV_PRIME
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        h = (h ^ bs[i].to_u64()) * p
+        h = (h ^ bs[i + 1u64].to_u64()) * p
+        h = (h ^ bs[i + 2u64].to_u64()) * p
+        h = (h ^ bs[i + 3u64].to_u64()) * p
+        h = (h ^ bs[i + 4u64].to_u64()) * p
+        h = (h ^ bs[i + 5u64].to_u64()) * p
+        h = (h ^ bs[i + 6u64].to_u64()) * p
+        h = (h ^ bs[i + 7u64].to_u64()) * p
+        i = i + 8u64
+    }
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * p
+        i = i + 1u64
+    }
+    h
+}
+
+// Parallel walls/infill/motion + parallel G-code straight from the chunks, then a sequential
+// FNV-1a hash and lookahead feed. Byte-identical with `gc_emit_klipper`.
+// Returns (walls_us, infill_us, motion_us, gcode_us, toolpath_us, gcode_bytes).
+@overflow(wrap)
+pub fn run_wi_gcode_stream_par(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb: RbResult,
+    cfg: SliceConfig,
+    threads: u64,
+    no_hash: bool,
+    mut pool: WiTpPool,
+    mut mp: MotionPlan,
+    layer_count: u32,
+    mut gc_out: GcodeResult,
+    mut tp: TpPath,
+) -> (f64, f64, f64, f64, f64, u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let n_layers = rb.layers.len()
+    let sqrt2 = 1.41421356237309504880
+    let solid_step_u = std.f64.round(cfg.line_width_um.to_f64() * sqrt2).to_i64()
+    let sparse_step_u = std.f64.round(cfg.infill_step_um.to_f64() * sqrt2).to_i64()
+    if solid_step_u < 100i64 { solid_step_u = 100i64 }
+    if sparse_step_u < solid_step_u { sparse_step_u = solid_step_u }
+    let pi = 3.14159265358979323846
+    let r_fil = 0.5 * cfg.filament_diam_mm
+    let fil_area = pi * r_fil * r_fil
+    let e_per_mm = (cfg.line_width_um.to_f64() * 0.001 * cfg.layer_height_um.to_f64() * 0.001) / fil_area
+
+    let n_chunks = threads * 4u64
+    if n_chunks > n_layers { n_chunks = n_layers }
+    if n_chunks == 0u64 { return (0.0, 0.0, 0.0, 0.0, 0.0, 0u64) }
+    let chunks = std.mem.take(mut pool.chunks)
+    for ci in 0u64..n_chunks {
+        let lo_l = (ci * n_layers) / n_chunks
+        let hi_l = ((ci + 1u64) * n_layers) / n_chunks
+        if ci < chunks.len() {
+            chunks[ci].lo_l = lo_l
+            chunks[ci].hi_l = hi_l
+            chunks[ci].mp_len = 0u64
+            chunks[ci].runs.clear()
+            chunks[ci].first_x = 0.0; chunks[ci].first_y = 0.0; chunks[ci].first_z = 0.0
+            chunks[ci].wall_rx.clear(); chunks[ci].wall_ry.clear()
+            chunks[ci].wall_off.clear(); chunks[ci].wall_cnt.clear(); chunks[ci].wall_knd.clear()
+            chunks[ci].inf_x0.clear(); chunks[ci].inf_y0.clear()
+            chunks[ci].inf_x1.clear(); chunks[ci].inf_y1.clear()
+            chunks[ci].inf_n = 0u64
+            chunks[ci].regs.clear()
+            chunks[ci].has_seam = false; chunks[ci].seam_n = 0u64; chunks[ci].seam_layer = 0u32
+            chunks[ci].have_moves = false
+            chunks[ci].last_x = 0.0; chunks[ci].last_y = 0.0; chunks[ci].last_z = 0.0
+            chunks[ci].w_segs = 0u64; chunks[ci].i_segs = 0u64
+            chunks[ci].walls_ns = 0u64; chunks[ci].infill_ns = 0u64
+        } else {
+            chunks.push(WiTpChunk.new(lo_l, hi_l))
+        }
+    }
+
+    let lz_ro: [i64] = layer_z_um
+    let vx_ro: [i64] = vert_x; let vy_ro: [i64] = vert_y
+    let pvo_ro: [u32] = path_v_offset; let pvc_ro: [u32] = path_v_count; let pv_ro: [u32] = path_vidx
+    let rl_ro: [RbLayer] = rb.layers; let rr_ro: [RbRegion] = rb.regions
+    let rc_ro: [RbContour] = rb.contours; let ri_ro: [u32] = rb.region_contour_indices
+    let cs_mut: [WiTpChunk] = std.Vec.slice_mut(mut chunks, 0u64, n_chunks)
+    std.tasks.par_for_chunks_mut(mut cs_mut, 1u64, |_idx, mut sub| {
+        if sub.len() == 0u64 { return }
+        witp_run_chunk(lz_ro, vx_ro, vy_ro, pvo_ro, pvc_ro, pv_ro, rl_ro, rr_ro, rc_ro, ri_ro, n_layers, cfg, solid_step_u, sparse_step_u, e_per_mm, no_hash, mut sub[0])
+        witp_chunk_box(mut sub[0])
+    })
+
+    // Sequential metadata stitch: hashes, bbox, seams, and per-chunk formatter entry state.
+    let tm0 = std.perf.now_ns()
+    let wall_h = FNV_OFFSET
+    let inf_h = FNV_OFFSET
+    let w_segs: u64 = 0u64
+    let i_segs: u64 = 0u64
+    let max_w_ns: u64 = 0u64
+    let max_i_ns: u64 = 0u64
+    let have_pos = false
+    let cur_x: f64 = 0.0; let cur_y: f64 = 0.0; let cur_z: f64 = 0.0
+    let have_box = false
+    let min_xm: f64 = 0.0; let min_ym: f64 = 0.0
+    let max_xm: f64 = 0.0; let max_ym: f64 = 0.0
+    let last_layer: u32 = 0xffff_ffffu32
+    let last_kind: u8 = 255u8
+    let last_f_i: i64 = -1i64
+    let last_z_um: i64 = -1_000_000i64
+    let fan_on = false
+    // With no moves at all, chunk 0 still carries the header and END_PRINT.
+    let first_ne: u64 = 0u64
+    let last_ne: u64 = 0u64
+
+    let gc_chunks = Vec.new<GcStreamChunk>()
+    for ci in 0u64..n_chunks {
+        gc_chunks.push(GcStreamChunk {
+            bytes: Vec.new<u8>(), cmds: 0u64,
+            is_first: false, is_last: false,
+            layer_count: layer_count,
+            min_x_mm: 0.0, min_y_mm: 0.0, max_x_mm: 0.0, max_y_mm: 0.0,
+            last_layer: last_layer, last_kind: last_kind,
+            last_f_i: last_f_i, last_z_um: last_z_um, fan_on: fan_on,
+            wi_idx: ci,
+        })
+        let ch = chunks[ci]
+        if ch.walls_ns > max_w_ns { max_w_ns = ch.walls_ns }
+        if ch.infill_ns > max_i_ns { max_i_ns = ch.infill_ns }
+        w_segs = w_segs + ch.w_segs
+        i_segs = i_segs + ch.i_segs
+        if !no_hash {
+            let w_pos: u64 = 0u64
+            let i_pos: u64 = 0u64
+            let nr = ch.regs.len()
+            for r_i in 0u64..nr {
+                let rr = ch.regs[r_i]
+                let nw = rr.w_cnt.to_u64()
+                for wk in 0u64..nw {
+                    let wi = w_pos + wk
+                    let off = ch.wall_off[wi]; let cnt = ch.wall_cnt[wi]; let knd = ch.wall_knd[wi]
+                    for k in 0u64..cnt {
+                        wall_h = wi_hash_pt(wall_h, ch.wall_rx[off + k], ch.wall_ry[off + k], knd)
+                    }
+                }
+                w_pos = w_pos + nw
+                let ne = rr.i_cnt.to_u64()
+                for ek in 0u64..ne {
+                    let ei = i_pos + ek
+                    inf_h = wi_hash_pt(inf_h, ch.inf_x0[ei], ch.inf_y0[ei], rr.inf_kind)
+                    inf_h = wi_hash_pt(inf_h, ch.inf_x1[ei], ch.inf_y1[ei], rr.inf_kind)
+                }
+                i_pos = i_pos + ne
+            }
+        }
+        if !ch.have_moves { continue }
+        if ch.have_box {
+            if !have_box {
+                min_xm = ch.min_xm; min_ym = ch.min_ym
+                max_xm = ch.max_xm; max_ym = ch.max_ym
+                have_box = true
+            } else {
+                if ch.min_xm < min_xm { min_xm = ch.min_xm }
+                if ch.min_ym < min_ym { min_ym = ch.min_ym }
+                if ch.max_xm > max_xm { max_xm = ch.max_xm }
+                if ch.max_ym > max_ym { max_ym = ch.max_ym }
+            }
+        }
+        if !have_pos { first_ne = ci }
+        last_ne = ci
+
+        let own_from: u64 = 0u64
+        let sn: u64 = 0u64
+        if have_pos {
+            let sx = ch.first_x; let sy = ch.first_y; let sz = ch.first_z
+            let dx = sx - cur_x; let dy = sy - cur_y
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            let retracted = dist > cfg.retract_min_travel_mm
+            own_from = 1u64
+            chunks[ci].has_seam = true
+            if retracted {
+                chunks[ci].seam_x0 = cur_x; chunks[ci].seam_y0 = cur_y; chunks[ci].seam_z0 = cur_z
+                chunks[ci].seam_e0 = -cfg.retract_mm; chunks[ci].seam_f0 = cfg.retract_f; chunks[ci].seam_k0 = MP_RETRACT
+                sn = 1u64
+            }
+            if dist > 1e-4 || std.f64.abs(sz - cur_z) > 1e-4 {
+                if sn == 0u64 {
+                    chunks[ci].seam_x0 = sx; chunks[ci].seam_y0 = sy; chunks[ci].seam_z0 = sz
+                    chunks[ci].seam_e0 = 0.0; chunks[ci].seam_f0 = cfg.travel_f; chunks[ci].seam_k0 = MP_TRAVEL
+                } else {
+                    chunks[ci].seam_x1 = sx; chunks[ci].seam_y1 = sy; chunks[ci].seam_z1 = sz
+                    chunks[ci].seam_e1 = 0.0; chunks[ci].seam_f1 = cfg.travel_f; chunks[ci].seam_k1 = MP_TRAVEL
+                }
+                sn = sn + 1u64
+            }
+            if retracted {
+                if sn == 1u64 {
+                    chunks[ci].seam_x1 = sx; chunks[ci].seam_y1 = sy; chunks[ci].seam_z1 = sz
+                    chunks[ci].seam_e1 = cfg.retract_mm; chunks[ci].seam_f1 = cfg.retract_f; chunks[ci].seam_k1 = MP_UNRETRACT
+                } else {
+                    chunks[ci].seam_x2 = sx; chunks[ci].seam_y2 = sy; chunks[ci].seam_z2 = sz
+                    chunks[ci].seam_e2 = cfg.retract_mm; chunks[ci].seam_f2 = cfg.retract_f; chunks[ci].seam_k2 = MP_UNRETRACT
+                }
+                sn = sn + 1u64
+            }
+            chunks[ci].seam_n = sn
+        }
+
+        // Advance the formatter state: walk this chunk's emitted moves backwards (own runs,
+        // then seam) until kind/F, layer and Z are all known. Unfound values carry over.
+        let got_tail = false
+        let got_layer = false
+        let got_z = false
+        let j = chunks[ci].runs.len()
+        while j > 0u64 && !(got_layer && got_z) {
+            j = j - 1u64
+            let r = chunks[ci].runs[j]
+            if r.hi.to_u64() <= own_from { continue }
+            if !got_tail {
+                last_kind = r.kind
+                last_f_i = std.f64.round(r.f).to_i64()
+                got_tail = true
+            }
+            if !got_layer && r.kind != MP_RETRACT && r.kind != MP_TRAVEL {
+                last_layer = r.layer
+                got_layer = true
+            }
+            if !got_z && r.kind != MP_RETRACT && r.kind != MP_UNRETRACT {
+                last_z_um = std.f64.round(r.z * 1000.0).to_i64()
+                got_z = true
+            }
+        }
+        while sn > 0u64 && !(got_layer && got_z) {
+            sn = sn - 1u64
+            let mv = witp_pos_f_at(chunks[ci], sn, e_per_mm)
+            if !got_tail {
+                last_kind = mv.0
+                last_f_i = std.f64.round(mv.5).to_i64()
+                got_tail = true
+            }
+            if !got_layer && mv.0 != MP_RETRACT && mv.0 != MP_TRAVEL {
+                last_layer = chunks[ci].seam_layer
+                got_layer = true
+            }
+            if !got_z && mv.0 != MP_RETRACT && mv.0 != MP_UNRETRACT {
+                last_z_um = std.f64.round(mv.3 * 1000.0).to_i64()
+                got_z = true
+            }
+        }
+        if got_layer && last_layer >= 1u32 { fan_on = true }
+
+        cur_x = chunks[ci].last_x; cur_y = chunks[ci].last_y; cur_z = chunks[ci].last_z
+        have_pos = true
+    }
+    gc_chunks[first_ne].is_first = true
+    gc_chunks[first_ne].min_x_mm = min_xm; gc_chunks[first_ne].min_y_mm = min_ym
+    gc_chunks[first_ne].max_x_mm = max_xm; gc_chunks[first_ne].max_y_mm = max_ym
+    gc_chunks[last_ne].is_last = true
+    let tm1 = std.perf.now_ns()
+
+    let cs_ro: [WiTpChunk] = chunks
+    let gs_mut: [GcStreamChunk] = std.Vec.view_of_mut(mut gc_chunks)
+    std.tasks.par_for_chunks_mut(mut gs_mut, 1u64, |_idx, mut sub| {
+        if sub.len() == 0u64 { return }
+        let wi = sub[0].wi_idx
+        gc_emit_wi_chunk(cs_ro[wi], e_per_mm, mut sub[0])
+    })
+
+    // Single fused pass per chunk: hash while bytes are L2/L3-hot, then immediately
+    // feed the TP path before moving on to the next chunk.
+    let tm_emit_end = std.perf.now_ns()
+    let total_bytes: u64 = 0u64
+    let total_cmds: u64 = 0u64
+    let h = FNV_OFFSET
+    let gc_hash_ns: u64 = 0u64
+    let tp_ns: u64 = 0u64
+    for ci in 0u64..n_chunks {
+        let cb: [u8] = gc_chunks[ci].bytes
+        let cn = cb.len()
+        let th0 = std.perf.now_ns()
+        total_bytes = total_bytes + cn
+        total_cmds = total_cmds + gc_chunks[ci].cmds
+        let bs: [u8] = cb[0u64..cn]
+        h = gc_fnv1a_8x(bs, h)
+        let th1 = std.perf.now_ns()
+        if cn > 0u64 {
+            tp_feed(mut tp, cb)
+        }
+        let th2 = std.perf.now_ns()
+        gc_hash_ns = gc_hash_ns + (th1 - th0)
+        tp_ns = tp_ns + (th2 - th1)
+    }
+    gc_out.cmd_count = total_cmds
+    gc_out.gcode_hash = h
+    let tf0 = std.perf.now_ns()
+    tp_finish(mut tp)
+    let tf1 = std.perf.now_ns()
+    tp_ns = tp_ns + (tf1 - tf0)
+    pool.chunks = move chunks
+
+    mp.wall_hash = wall_h
+    mp.infill_hash = inf_h
+    mp.wall_segs = w_segs
+    mp.infill_segs = i_segs
+    mp.min_x_mm = min_xm; mp.min_y_mm = min_ym; mp.max_x_mm = max_xm; mp.max_y_mm = max_ym
+    (
+        max_w_ns.to_f64() / 1000.0, max_i_ns.to_f64() / 1000.0,
+        (tm1 - tm0).to_f64() / 1000.0,
+        ((tm_emit_end - tm1) + gc_hash_ns).to_f64() / 1000.0,
+        tp_ns.to_f64() / 1000.0, total_bytes,
+    )
+}

@@ -1,0 +1,828 @@
+namespace blood_slice
+
+// End-to-end M3-downstream geometry: miter-limited wall/perimeter inset,
+// exact integer ±45° scanline skin & rectilinear infill (u = x+y, v = y-x),
+// and deterministic motion plan generation (travel, retract/unretract, E calc).
+
+pub const MP_TRAVEL: u8 = 0u8
+pub const MP_WALL_OUTER: u8 = 1u8
+pub const MP_WALL_INNER: u8 = 2u8
+pub const MP_SKIN: u8 = 3u8
+pub const MP_INFILL: u8 = 4u8
+pub const MP_RETRACT: u8 = 5u8
+pub const MP_UNRETRACT: u8 = 6u8
+
+@derive(Copy)
+pub struct SliceConfig {
+    pub layer_height_um: i64,
+    pub line_width_um: i64,
+    pub wall_count: u32,
+    pub bottom_layers: u32,
+    pub top_layers: u32,
+    pub infill_step_um: i64,
+    pub filament_diam_mm: f64,
+    pub retract_mm: f64,
+    pub retract_min_travel_mm: f64,
+    pub outer_wall_f: f64,
+    pub inner_wall_f: f64,
+    pub skin_f: f64,
+    pub infill_f: f64,
+    pub travel_f: f64,
+    pub retract_f: f64,
+}
+
+pub fn SliceConfig.default(layer_height_um: i64) -> SliceConfig {
+    SliceConfig {
+        layer_height_um: layer_height_um,
+        line_width_um: 420i64,
+        wall_count: 2u32,
+        bottom_layers: 3u32,
+        top_layers: 3u32,
+        infill_step_um: 2800i64,
+        filament_diam_mm: 1.75,
+        retract_mm: 0.8,
+        retract_min_travel_mm: 1.5,
+        outer_wall_f: 2400.0,
+        inner_wall_f: 4800.0,
+        skin_f: 3600.0,
+        infill_f: 6000.0,
+        travel_f: 18000.0,
+        retract_f: 2700.0,
+    }
+}
+
+pub struct MotionPlan {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub z: Vec<f64>,
+    pub e: Vec<f64>,
+    pub f: Vec<f64>,
+    pub kind: Vec<u8>,
+    pub layer: Vec<u32>,
+    pub wall_hash: u64,
+    pub infill_hash: u64,
+    pub wall_segs: u64,
+    pub infill_segs: u64,
+    pub walls_us: f64,
+    pub infill_us: f64,
+    pub motion_us: f64,
+    pub min_x_mm: f64,
+    pub min_y_mm: f64,
+    pub max_x_mm: f64,
+    pub max_y_mm: f64,
+}
+
+pub fn MotionPlan.new() -> MotionPlan {
+    MotionPlan {
+        x: Vec.new<f64>(),
+        y: Vec.new<f64>(),
+        z: Vec.new<f64>(),
+        e: Vec.new<f64>(),
+        f: Vec.new<f64>(),
+        kind: Vec.new<u8>(),
+        layer: Vec.new<u32>(),
+        wall_hash: FNV_OFFSET,
+        infill_hash: FNV_OFFSET,
+        wall_segs: 0u64,
+        infill_segs: 0u64,
+        walls_us: 0.0,
+        infill_us: 0.0,
+        motion_us: 0.0,
+        min_x_mm: 0.0,
+        min_y_mm: 0.0,
+        max_x_mm: 0.0,
+        max_y_mm: 0.0,
+    }
+}
+
+@overflow(wrap)
+@inline
+fn wi_ring_signed_area(rx: [i64], ry: [i64], n: u64) -> I128 {
+    if n < 3u64 { return i128_zero() }
+    if n <= 500_000u64 && rx.len() >= n && ry.len() >= n {
+        let lim: i64 = 1_048_575i64
+        let mask: u64 = 0xffff_ffff_ffe0_0000u64
+        let prev_x = rx[n - 1u64]
+        let prev_y = ry[n - 1u64]
+        // Loop below ORs every vertex (including n-1) into `chk`, so no
+        // separate initial term for the last vertex is needed.
+        let chk: u64 = 0u64
+        let acc64: i64 = 0i64
+        for i in 0u64..n {
+            let x = rx[i]; let y = ry[i]
+            chk = chk | (x + lim).to_u64() | (y + lim).to_u64()
+            acc64 = acc64 + (prev_x * y - prev_y * x)
+            prev_x = x; prev_y = y
+        }
+        if (chk & mask) == 0u64 { return i128_from_i64(acc64) }
+    }
+    let acc = i128_zero()
+    let j = n - 1u64
+    for i in 0u64..n {
+        let p0 = i128_mul_i64(rx[j], ry[i])
+        let p1 = i128_mul_i64(ry[j], rx[i])
+        acc = i128_add(acc, i128_sub(p0, p1))
+        j = i
+    }
+    acc
+}
+
+fn wi_reverse_ring(mut rx: Vec<i64>, mut ry: Vec<i64>) {
+    let n = rx.len()
+    let i: u64 = 0u64
+    let j = n
+    while i + 1u64 < j {
+        j = j - 1u64
+        let tx = rx[i]; let ty = ry[i]
+        rx[i] = rx[j]; ry[i] = ry[j]
+        rx[j] = tx; ry[j] = ty
+        i = i + 1u64
+    }
+}
+
+// Normalize a ring to CCW if outer (is_hole == false) or CW if hole (is_hole == true),
+// so the left-hand inward normal (-dy, dx)/len always steps into the solid region.
+@overflow(wrap)
+fn wi_load_ring(
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    p_idx: u64, is_hole: bool,
+    mut rx: Vec<i64>, mut ry: Vec<i64>,
+) -> bool {
+    let v_off = path_v_offset[p_idx].to_u64()
+    let v_cnt = path_v_count[p_idx].to_u64()
+    fm1_ensure_i64_len(mut rx, v_cnt); fm1_ensure_i64_len(mut ry, v_cnt)
+    if v_cnt < 3u64 { return false }
+    let rx_m: [i64] = std.Vec.view_of_mut(mut rx)
+    let ry_m: [i64] = std.Vec.view_of_mut(mut ry)
+    if rx_m.len() < v_cnt || ry_m.len() < v_cnt || path_vidx.len() < v_off + v_cnt { return false }
+    let pv_s: [u32] = path_vidx[v_off..(v_off + v_cnt)]
+    let out_n: u64 = 0u64
+    let prev_x: i64 = 0i64
+    let prev_y: i64 = 0i64
+    let lim: i64 = 1_048_575i64
+    let mask: u64 = 0xffff_ffff_ffe0_0000u64
+    let chk: u64 = 0u64
+    let acc64: i64 = 0i64
+    for k in 0u64..v_cnt {
+        let vi = pv_s[k].to_u64()
+        let x = vert_x[vi]; let y = vert_y[vi]
+        if out_n > 0u64 && prev_x == x && prev_y == y { continue }
+        chk = chk | (x + lim).to_u64() | (y + lim).to_u64()
+        acc64 = acc64 + (prev_x * y - prev_y * x)
+        rx_m[out_n] = x; ry_m[out_n] = y
+        prev_x = x; prev_y = y
+        out_n = out_n + 1u64
+    }
+    let rx0 = rx_m[0]
+    let ry0 = ry_m[0]
+    while out_n > 2u64 && rx_m[out_n - 1u64] == rx0 && ry_m[out_n - 1u64] == ry0 {
+        out_n = out_n - 1u64
+    }
+    rx.truncate(out_n); ry.truncate(out_n)
+    let n = out_n
+    if n < 3u64 { return false }
+    let cmp: i8 = 0i8
+    if n <= 500_000u64 && (chk & mask) == 0u64 {
+        let total = acc64 + (prev_x * ry0 - prev_y * rx0)
+        if total == 0i64 { return false }
+        cmp = if total > 0i64 { 1i8 } else { -1i8 }
+    } else {
+        let a = wi_ring_signed_area(rx, ry, n)
+        cmp = i128_cmp(a, i128_zero())
+        if cmp == 0i8 { return false }
+    }
+    if (!is_hole && cmp < 0i8) || (is_hole && cmp > 0i8) {
+        wi_reverse_ring(mut rx, mut ry)
+    }
+    true
+}
+
+// Precompute unit left-hand edge normals once per ring so outer/inner/infill
+// offsets reuse them instead of recomputing sqrt + div 3x per contour.
+fn wi_compute_edge_normals(src_x: [i64], src_y: [i64], n: u64, mut enx: Vec<f64>, mut eny: Vec<f64>) {
+    fm1_ensure_f64_len(mut enx, n); fm1_ensure_f64_len(mut eny, n)
+    if n < 3u64 || src_x.len() < n || src_y.len() < n { return }
+    let enx_m: [f64] = std.Vec.view_of_mut(mut enx)
+    let eny_m: [f64] = std.Vec.view_of_mut(mut eny)
+    if enx_m.len() < n || eny_m.len() < n { return }
+    let sx_s: [i64] = src_x[0u64..n]
+    let sy_s: [i64] = src_y[0u64..n]
+    let sx0 = sx_s[0].to_f64()
+    let sy0 = sy_s[0].to_f64()
+    let x0 = sx0
+    let y0 = sy0
+    let last = n - 1u64
+    // Branch-free rolling walk: edge `i` is (src[i] -> src[i+1]) for i < last,
+    // each source vertex loaded exactly once (as the next edge's start).
+    for i in 0u64..last {
+        let x1 = sx_s[i + 1u64].to_f64()
+        let y1 = sy_s[i + 1u64].to_f64()
+        let dx = x1 - x0
+        let dy = y1 - y0
+        x0 = x1; y0 = y1
+        let l = std.f64.sqrt(dx * dx + dy * dy)
+        if l > 1e-6 {
+            enx_m[i] = -dy / l
+            eny_m[i] = dx / l
+        } else {
+            enx_m[i] = 0.0
+            eny_m[i] = 0.0
+        }
+    }
+    // Peeled closing edge (n-1 -> 0): no wrap test inside the walk above.
+    let cl_dx = sx0 - x0
+    let cl_dy = sy0 - y0
+    let cl_l = std.f64.sqrt(cl_dx * cl_dx + cl_dy * cl_dy)
+    if cl_l > 1e-6 {
+        enx_m[last] = -cl_dy / cl_l
+        eny_m[last] = cl_dx / cl_l
+    } else {
+        enx_m[last] = 0.0
+        eny_m[last] = 0.0
+    }
+    enx.truncate(n); eny.truncate(n)
+}
+
+// Miter-limited inward offset of a normalized ring (CCW outer or CW hole).
+// Reuses precomputed unit edge normals (zero sqrt/div per edge!).
+// Rejects degenerate/inverted offset rings by checking signed-area sign.
+@overflow(wrap)
+fn wi_offset_ring(
+    src_x: [i64], src_y: [i64], enx: [f64], eny: [f64], n: u64, dist_um: f64, is_hole: bool,
+    mut dst_x: Vec<i64>, mut dst_y: Vec<i64>,
+) -> bool {
+    fm1_ensure_i64_len(mut dst_x, n); fm1_ensure_i64_len(mut dst_y, n)
+    let dx_m: [i64] = std.Vec.view_of_mut(mut dst_x)
+    let dy_m: [i64] = std.Vec.view_of_mut(mut dst_y)
+    if n < 3u64 || src_x.len() < n || src_y.len() < n || enx.len() < n || eny.len() < n { return false }
+    if dx_m.len() < n || dy_m.len() < n { return false }
+    let sx_s: [i64] = src_x[0u64..n]
+    let sy_s: [i64] = src_y[0u64..n]
+    let enx_s: [f64] = enx[0u64..n]
+    let eny_s: [f64] = eny[0u64..n]
+    let miter_max = 2.0
+    let cap_len = dist_um * miter_max
+    let cap_len2 = cap_len * cap_len
+    let eff_cap2 = if cap_len2 > 1e-12 { cap_len2 } else { 1e-12 }
+    let out_n: u64 = 0u64
+    let nx0 = enx_s[n - 1u64]; let ny0 = eny_s[n - 1u64]
+    let prev_px: i64 = 0i64
+    let prev_py: i64 = 0i64
+    let lim: i64 = 1_048_575i64
+    let mask: u64 = 0xffff_ffff_ffe0_0000u64
+    let chk: u64 = 0u64
+    let acc64: i64 = 0i64
+    for i in 0u64..n {
+        let x1 = sx_s[i].to_f64()
+        let y1 = sy_s[i].to_f64()
+        let nx1 = enx_s[i];  let ny1 = eny_s[i]
+        let bx = nx0 + nx1
+        let by = ny0 + ny1
+        let dot = nx0 * nx1 + ny0 * ny1
+        let ox: f64 = 0.0
+        let oy: f64 = 0.0
+        let denom = 1.0 + dot
+        if denom > 0.5 {
+            // Exact miter: projects to `dist_um` on both adjacent edges.
+            let scale = dist_um / denom
+            let mx = bx * scale
+            let my = by * scale
+            let mlen2 = mx * mx + my * my
+            if mlen2 > eff_cap2 {
+                let k = cap_len / std.f64.sqrt(mlen2)
+                ox = mx * k; oy = my * k
+            } else {
+                ox = mx; oy = my
+            }
+        } else {
+            let blen = std.f64.sqrt(bx * bx + by * by)
+            if blen > 1e-6 {
+                // `cap_len == dist_um * miter_max` (identical f64 product, precomputed).
+                let k = cap_len / blen
+                ox = bx * k; oy = by * k
+            } else {
+                ox = nx0 * dist_um; oy = ny0 * dist_um
+            }
+        }
+        nx0 = nx1; ny0 = ny1
+        let px = std.f64.round(x1 + ox).to_i64()
+        let py = std.f64.round(y1 + oy).to_i64()
+        if out_n > 0u64 && prev_px == px && prev_py == py { continue }
+        chk = chk | (px + lim).to_u64() | (py + lim).to_u64()
+        acc64 = acc64 + (prev_px * py - prev_py * px)
+        dx_m[out_n] = px; dy_m[out_n] = py
+        prev_px = px; prev_py = py
+        out_n = out_n + 1u64
+    }
+    let x0 = dx_m[0]
+    let y0 = dy_m[0]
+    while out_n > 2u64 && dx_m[out_n - 1u64] == x0 && dy_m[out_n - 1u64] == y0 {
+        out_n = out_n - 1u64
+    }
+    dst_x.truncate(out_n); dst_y.truncate(out_n)
+    let m = out_n
+    if m < 3u64 { return false }
+    if m <= 500_000u64 && (chk & mask) == 0u64 {
+        let total = acc64 + (prev_px * y0 - prev_py * x0)
+        return (is_hole && total < 0i64) || (!is_hole && total > 0i64)
+    }
+    let a = wi_ring_signed_area(dst_x, dst_y, m)
+    let cmp = i128_cmp(a, i128_zero())
+    if (!is_hole && cmp <= 0i8) || (is_hole && cmp >= 0i8) {
+        return false
+    }
+    true
+}
+
+fn wi_push_move(
+    mut mp: MotionPlan,
+    x: f64, y: f64, z: f64, e: f64, f: f64, kind: u8, li: u32,
+) {
+    mp.x.push(x); mp.y.push(y); mp.z.push(z); mp.e.push(e); mp.f.push(f)
+    mp.kind.push(kind); mp.layer.push(li)
+}
+
+fn wi_emit_travel_and_retract(
+    mut mp: MotionPlan,
+    cur_x: f64, cur_y: f64, cur_z: f64,
+    tx: f64, ty: f64, tz: f64,
+    cfg: SliceConfig,
+    have_pos: bool,
+) -> bool {
+    let dx = tx - cur_x
+    let dy = ty - cur_y
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    let need_retract = have_pos && dist > cfg.retract_min_travel_mm
+    if need_retract {
+        wi_push_move(mut mp, cur_x, cur_y, cur_z, -cfg.retract_mm, cfg.retract_f, MP_RETRACT, 0u32)
+    }
+    if !have_pos || dist > 1e-4 || std.f64.abs(tz - cur_z) > 1e-4 {
+        wi_push_move(mut mp, tx, ty, tz, 0.0, cfg.travel_f, MP_TRAVEL, 0u32)
+    }
+    need_retract
+}
+
+fn wi_insertion_sort_f64(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+    }
+}
+
+fn wi_insertion_sort_f64_n(mut xs: [f64], n: u64) {
+    if n < 2u64 { return }
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn wi_hash_pt(h0: u64, x_um: i64, y_um: i64, kind: u8) -> u64 {
+    // Unrolled FNV-1a LE (x bytes, y bytes, kind) with prime hoisted in a
+    // local so it is loaded once, not reloaded per byte. Bit-identical to
+    // fnv_i64_le(h, x); fnv_i64_le(.., y); fnv_u8(.., kind).
+    let p = FNV_PRIME
+    let h = h0
+    let xv = x_um.to_u64()
+    h = (h ^ (xv & 0xffu64)) * p
+    h = (h ^ ((xv >> 8u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 16u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 24u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 32u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 40u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 48u64) & 0xffu64)) * p
+    h = (h ^ ((xv >> 56u64) & 0xffu64)) * p
+    let yv = y_um.to_u64()
+    h = (h ^ (yv & 0xffu64)) * p
+    h = (h ^ ((yv >> 8u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 16u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 24u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 32u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 40u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 48u64) & 0xffu64)) * p
+    h = (h ^ ((yv >> 56u64) & 0xffu64)) * p
+    (h ^ kind.to_u64()) * p
+}
+
+@overflow(wrap)
+pub fn wi_generate_motion_plan(
+    layer_z_um: [i64],
+    vert_x: [i64], vert_y: [i64],
+    path_v_offset: [u32], path_v_count: [u32], path_vidx: [u32],
+    rb: RbResult,
+    cfg: SliceConfig,
+    mut mp: MotionPlan,
+) -> i32 needs { std.sys.Clock } {
+    mp.x.clear(); mp.y.clear(); mp.z.clear(); mp.e.clear(); mp.f.clear()
+    mp.kind.clear(); mp.layer.clear()
+    mp.wall_hash = FNV_OFFSET
+    mp.infill_hash = FNV_OFFSET
+    mp.wall_segs = 0u64
+    mp.infill_segs = 0u64
+
+    let n_layers = rb.layers.len()
+    if n_layers == 0u64 { return 0i32 }
+
+    let pi = 3.14159265358979323846
+    let r_fil = 0.5 * cfg.filament_diam_mm
+    let fil_area = pi * r_fil * r_fil
+    let width_mm = cfg.line_width_um.to_f64() * 0.001
+    let height_mm = cfg.layer_height_um.to_f64() * 0.001
+    let e_per_mm = (width_mm * height_mm) / fil_area
+    let sqrt2 = 1.41421356237309504880
+    let solid_step_u = std.f64.round(cfg.line_width_um.to_f64() * sqrt2).to_i64()
+    let sparse_step_u = std.f64.round(cfg.infill_step_um.to_f64() * sqrt2).to_i64()
+    if solid_step_u < 100i64 { solid_step_u = 100i64 }
+    if sparse_step_u < solid_step_u { sparse_step_u = solid_step_u }
+
+    let walls_ns: u64 = 0u64
+    let infill_ns: u64 = 0u64
+    let motion_ns: u64 = 0u64
+    let wall_h = FNV_OFFSET
+    let inf_h = FNV_OFFSET
+    let w_segs: u64 = 0u64
+    let i_segs: u64 = 0u64
+
+    let have_pos = false
+    let have_box = false
+    let min_xm = 0.0; let min_ym = 0.0; let max_xm = 0.0; let max_ym = 0.0
+    let cur_x = 0.0; let cur_y = 0.0; let cur_z = 0.0
+
+    let src_x = Vec.new<i64>()
+    let src_y = Vec.new<i64>()
+    let enx = Vec.new<f64>()
+    let eny = Vec.new<f64>()
+    let dst_x = Vec.new<i64>()
+    let dst_y = Vec.new<i64>()
+
+    // Per-region infill boundary segments in rotated integer (u, v) space.
+    let seg_u0 = Vec.new<i64>()
+    let seg_v0 = Vec.new<i64>()
+    let seg_u1 = Vec.new<i64>()
+    let seg_v1 = Vec.new<i64>()
+    let hits_v = Vec.new<f64>()
+    let bucket_head = Vec.new<i32>()
+    let seg_next = Vec.new<i32>()
+    let act_hi = Vec.new<i64>()
+    let act_u0 = Vec.new<i64>()
+    let act_du = Vec.new<f64>()
+    let act_sv0 = Vec.new<f64>()
+    let act_dsv = Vec.new<f64>()
+    let emit_x0 = Vec.new<i64>()
+    let emit_y0 = Vec.new<i64>()
+    let emit_x1 = Vec.new<i64>()
+    let emit_y1 = Vec.new<i64>()
+
+    // Layer-local wall rings stored flattened for clean ordering: inner -> outer.
+    let wall_rx = Vec.new<i64>()
+    let wall_ry = Vec.new<i64>()
+    let wall_off = Vec.new<u64>()
+    let wall_cnt = Vec.new<u64>()
+    let wall_knd = Vec.new<u8>()
+
+    for li in 0u64..n_layers {
+        let lay = rb.layers[li]
+        let reg_off = lay.region_offset.to_u64()
+        let reg_cnt = lay.region_count.to_u64()
+        if reg_cnt == 0u64 { continue }
+        let lz_um = if li < layer_z_um.len() { layer_z_um[li] } else { (li.to_i64() + 1i64) * cfg.layer_height_um }
+        let lz_mm = lz_um.to_f64() * 0.001
+        let li_u32 = li.to_u32()
+        let is_solid = (li < cfg.bottom_layers.to_u64()) || (li + cfg.top_layers.to_u64() >= n_layers)
+        let step_u = if is_solid { solid_step_u } else { sparse_step_u }
+        let flip_dir = (li & 1u64) != 0u64
+        let inf_kind = if is_solid { MP_SKIN } else { MP_INFILL }
+        let inf_feed = if is_solid { cfg.skin_f } else { cfg.infill_f }
+
+        for ri in 0u64..reg_cnt {
+            let reg = rb.regions[reg_off + ri]
+            let rc_off = reg.contour_offset.to_u64()
+            let rc_cnt = reg.contour_count.to_u64()
+            if rc_cnt == 0u64 { continue }
+
+            let tw0 = std.perf.now_ns()
+            wall_rx.clear(); wall_ry.clear(); wall_off.clear(); wall_cnt.clear(); wall_knd.clear()
+            // Logical segment count; `seg_u0..v1` are over-grown and written by index
+            // through hoisted views, never read past `n_segs`.
+            let n_segs: u64 = 0u64
+            let have_uv = false
+            let u_min: i64 = 0i64; let u_max: i64 = 0i64
+
+            for ci in 0u64..rc_cnt {
+                let c_idx = rb.region_contour_indices[rc_off + ci].to_u64()
+                let c = rb.contours[c_idx]
+                let is_hole = c.role == 2u8
+                if !wi_load_ring(vert_x, vert_y, path_v_offset, path_v_count, path_vidx, c.path_idx.to_u64(), is_hole, mut src_x, mut src_y) {
+                    continue
+                }
+                let sn = src_x.len()
+                wi_compute_edge_normals(src_x, src_y, sn, mut enx, mut eny)
+                // Emit inner wall(s) first, then outer wall (matches standard slicers).
+                let wi_idx: u32 = cfg.wall_count
+                while wi_idx > 0u32 {
+                    wi_idx = wi_idx - 1u32
+                    let inset = (wi_idx.to_f64() + 0.5) * cfg.line_width_um.to_f64()
+                    if wi_offset_ring(src_x, src_y, enx, eny, sn, inset, is_hole, mut dst_x, mut dst_y) {
+                        let off = wall_rx.len()
+                        let dn = dst_x.len()
+                        let knd = if wi_idx == 0u32 { MP_WALL_OUTER } else { MP_WALL_INNER }
+                        wall_rx.append_copy(dst_x); wall_ry.append_copy(dst_y)
+                        let dx_s: [i64] = dst_x.view_of(); let dy_s: [i64] = dst_y.view_of()
+                        for k in 0u64..dn {
+                            wall_h = wi_hash_pt(wall_h, dx_s[k], dy_s[k], knd)
+                        }
+                        wall_off.push(off); wall_cnt.push(dn); wall_knd.push(knd)
+                        w_segs = w_segs + dn
+                    }
+                }
+                // Build infill boundary inset by `wall_count * line_width_um`.
+                let inf_inset = cfg.wall_count.to_f64() * cfg.line_width_um.to_f64()
+                if wi_offset_ring(src_x, src_y, enx, eny, sn, inf_inset, is_hole, mut dst_x, mut dst_y) {
+                    let dn = dst_x.len()
+                    if dn == 0u64 { continue }
+                    let seg_need = n_segs + dn
+                    fm1_ensure_i64_len(mut seg_u0, seg_need)
+                    fm1_ensure_i64_len(mut seg_v0, seg_need)
+                    fm1_ensure_i64_len(mut seg_u1, seg_need)
+                    fm1_ensure_i64_len(mut seg_v1, seg_need)
+                    let seg_u0_vec = std.mem.take(mut seg_u0)
+                    let seg_v0_vec = std.mem.take(mut seg_v0)
+                    let seg_u1_vec = std.mem.take(mut seg_u1)
+                    let seg_v1_vec = std.mem.take(mut seg_v1)
+                    let su0w: [i64] = std.Vec.view_of_mut(mut seg_u0_vec)
+                    let sv0w: [i64] = std.Vec.view_of_mut(mut seg_v0_vec)
+                    let su1w: [i64] = std.Vec.view_of_mut(mut seg_u1_vec)
+                    let sv1w: [i64] = std.Vec.view_of_mut(mut seg_v1_vec)
+                    let dx_s: [i64] = dst_x.view_of(); let dy_s: [i64] = dst_y.view_of()
+                    // Exact integer ±45° rotation: (x+y, y-x) or (y-x, x+y).
+                    if !flip_dir {
+                        let first_u = dx_s[0u64] + dy_s[0u64]
+                        let first_v = dy_s[0u64] - dx_s[0u64]
+                        let u0 = first_u; let v0 = first_v
+                        if !have_uv { u_min = first_u; u_max = first_u; have_uv = true }
+                        if first_u < u_min { u_min = first_u } else if first_u > u_max { u_max = first_u }
+                        for k in 0u64..(dn - 1u64) {
+                            let kn = k + 1u64
+                            let x1 = dx_s[kn]; let y1 = dy_s[kn]
+                            let u1 = x1 + y1
+                            let v1 = y1 - x1
+                            if u1 < u_min { u_min = u1 } else if u1 > u_max { u_max = u1 }
+                            if u0 != u1 {
+                                su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = u1; sv1w[n_segs] = v1
+                                n_segs = n_segs + 1u64
+                            }
+                            u0 = u1; v0 = v1
+                        }
+                        // Closing edge (dn - 1 -> 0), peeled out of the hot loop.
+                        if u0 != first_u {
+                            su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = first_u; sv1w[n_segs] = first_v
+                            n_segs = n_segs + 1u64
+                        }
+                    } else {
+                        let first_u = dy_s[0u64] - dx_s[0u64]
+                        let first_v = dx_s[0u64] + dy_s[0u64]
+                        let u0 = first_u; let v0 = first_v
+                        if !have_uv { u_min = first_u; u_max = first_u; have_uv = true }
+                        if first_u < u_min { u_min = first_u } else if first_u > u_max { u_max = first_u }
+                        for k in 0u64..(dn - 1u64) {
+                            let kn = k + 1u64
+                            let x1 = dx_s[kn]; let y1 = dy_s[kn]
+                            let u1 = y1 - x1
+                            let v1 = x1 + y1
+                            if u1 < u_min { u_min = u1 } else if u1 > u_max { u_max = u1 }
+                            if u0 != u1 {
+                                su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = u1; sv1w[n_segs] = v1
+                                n_segs = n_segs + 1u64
+                            }
+                            u0 = u1; v0 = v1
+                        }
+                        // Closing edge (dn - 1 -> 0), peeled out of the hot loop.
+                        if u0 != first_u {
+                            su0w[n_segs] = u0; sv0w[n_segs] = v0; su1w[n_segs] = first_u; sv1w[n_segs] = first_v
+                            n_segs = n_segs + 1u64
+                        }
+                    }
+                    seg_u0 = move seg_u0_vec; seg_v0 = move seg_v0_vec
+                    seg_u1 = move seg_u1_vec; seg_v1 = move seg_v1_vec
+                }
+            }
+            let tw1 = std.perf.now_ns()
+            walls_ns = walls_ns + (tw1 - tw0)
+
+            // Exact even-odd integer scanline clipping for skin / rectilinear infill.
+            emit_x0.clear(); emit_y0.clear(); emit_x1.clear(); emit_y1.clear()
+            if have_uv && n_segs >= 2u64 {
+                let first_u = ((u_min + step_u) / step_u) * step_u
+                if first_u < u_max {
+                    let n_scan = ((u_max - 1i64 - first_u) / step_u).to_u64() + 1u64
+                    while bucket_head.len() < n_scan { bucket_head.push(-1i32) }
+                    while seg_next.len() < n_segs { seg_next.push(-1i32) }
+                    fm1_ensure_i64_len(mut act_hi, n_segs)
+                    fm1_ensure_i64_len(mut act_u0, n_segs)
+                    fm1_ensure_f64_len(mut act_du, n_segs)
+                    fm1_ensure_f64_len(mut act_sv0, n_segs)
+                    fm1_ensure_f64_len(mut act_dsv, n_segs)
+                    fm1_ensure_f64_len(mut hits_v, n_segs)
+                    let su0: [i64] = seg_u0.view_of()
+                    let sv0: [i64] = seg_v0.view_of()
+                    let su1: [i64] = seg_u1.view_of()
+                    let sv1: [i64] = seg_v1.view_of()
+                    let bh: [i32] = std.Vec.view_of_mut(mut bucket_head)
+                    let sn: [i32] = std.Vec.view_of_mut(mut seg_next)
+                    let hits_vec = std.mem.take(mut hits_v)
+                    let hv: [f64] = std.Vec.view_of_mut(mut hits_vec)
+                    let act_hi_vec = std.mem.take(mut act_hi)
+                    let act_u0_vec = std.mem.take(mut act_u0)
+                    let act_du_vec = std.mem.take(mut act_du)
+                    let act_sv0_vec = std.mem.take(mut act_sv0)
+                    let act_dsv_vec = std.mem.take(mut act_dsv)
+                    let ahi: [i64] = std.Vec.view_of_mut(mut act_hi_vec)
+                    let au0: [i64] = std.Vec.view_of_mut(mut act_u0_vec)
+                    let adu: [f64] = std.Vec.view_of_mut(mut act_du_vec)
+                    let asv0: [f64] = std.Vec.view_of_mut(mut act_sv0_vec)
+                    let adsv: [f64] = std.Vec.view_of_mut(mut act_dsv_vec)
+                    for ki in 0u64..n_scan { bh[ki] = -1i32 }
+                    for si in 0u64..n_segs {
+                        let u0 = su0[si]; let u1 = su1[si]
+                        let lo = if u0 < u1 { u0 } else { u1 }
+                        let hi = if u0 < u1 { u1 } else { u0 }
+                        let k0 = if lo <= first_u { 0u64 } else { ((lo - first_u + step_u - 1i64) / step_u).to_u64() }
+                        if k0 < n_scan && first_u + k0.to_i64() * step_u < hi {
+                            sn[si] = bh[k0]
+                            bh[k0] = si.to_i32()
+                        }
+                    }
+                    let al: u64 = 0u64
+                    let u = first_u
+                    let rev = false
+                    let min_span_v = cfg.line_width_um.to_f64() * 0.5
+                    for ki in 0u64..n_scan {
+                        let ai: u64 = 0u64
+                        while ai < al {
+                            if ahi[ai] <= u {
+                                al = al - 1u64
+                                ahi[ai] = ahi[al]
+                                au0[ai] = au0[al]
+                                adu[ai] = adu[al]
+                                asv0[ai] = asv0[al]
+                                adsv[ai] = adsv[al]
+                            } else {
+                                ai = ai + 1u64
+                            }
+                        }
+                        let s = bh[ki]
+                        while s >= 0i32 {
+                            let su = s.to_u64()
+                            let u0 = su0[su]; let u1 = su1[su]
+                            ahi[al] = if u0 < u1 { u1 } else { u0 }
+                            au0[al] = u0
+                            adu[al] = (u1 - u0).to_f64()
+                            asv0[al] = sv0[su].to_f64()
+                            adsv[al] = (sv1[su] - sv0[su]).to_f64()
+                            al = al + 1u64
+                            s = sn[su]
+                        }
+                        for ai in 0u64..al {
+                            let t = (u - au0[ai]).to_f64() / adu[ai]
+                            let v = asv0[ai] + t * adsv[ai]
+                            hv[ai] = v
+                        }
+                        let nh = al
+                        if nh >= 2u64 {
+                            wi_insertion_sort_f64_n(mut hv, al)
+                            let pairs = al / 2u64
+                            let uf = u.to_f64()
+                            for pk in 0u64..pairs {
+                                let pi_i = if rev { pairs - 1u64 - pk } else { pk }
+                                let va = hv[pi_i * 2u64]
+                                let vb = hv[pi_i * 2u64 + 1u64]
+                                if vb - va >= min_span_v {
+                                    let v_start = if rev { vb } else { va }
+                                    let v_end   = if rev { va } else { vb }
+                                    let ax: i64 = 0i64; let ay: i64 = 0i64
+                                    let bx: i64 = 0i64; let by: i64 = 0i64
+                                    if !flip_dir {
+                                        ax = std.f64.round((uf - v_start) * 0.5).to_i64()
+                                        ay = std.f64.round((uf + v_start) * 0.5).to_i64()
+                                        bx = std.f64.round((uf - v_end) * 0.5).to_i64()
+                                        by = std.f64.round((uf + v_end) * 0.5).to_i64()
+                                    } else {
+                                        ax = std.f64.round((v_start - uf) * 0.5).to_i64()
+                                        ay = std.f64.round((v_start + uf) * 0.5).to_i64()
+                                        bx = std.f64.round((v_end - uf) * 0.5).to_i64()
+                                        by = std.f64.round((v_end + uf) * 0.5).to_i64()
+                                    }
+                                    emit_x0.push(ax); emit_y0.push(ay)
+                                    emit_x1.push(bx); emit_y1.push(by)
+                                    inf_h = wi_hash_pt(inf_h, ax, ay, inf_kind)
+                                    inf_h = wi_hash_pt(inf_h, bx, by, inf_kind)
+                                    i_segs = i_segs + 1u64
+                                }
+                            }
+                        }
+                        rev = !rev
+                        u = u + step_u
+                    }
+                    hits_v = move hits_vec
+                    act_hi = move act_hi_vec
+                    act_u0 = move act_u0_vec
+                    act_du = move act_du_vec
+                    act_sv0 = move act_sv0_vec
+                    act_dsv = move act_dsv_vec
+                }
+            }
+            let tw2 = std.perf.now_ns()
+            infill_ns = infill_ns + (tw2 - tw1)
+
+            // Emit motion moves: walls (inner -> outer), then skin/infill lines.
+            let nw = wall_off.len()
+            let wrx: [i64] = wall_rx.view_of(); let wry: [i64] = wall_ry.view_of()
+            let wall_off_s: [u64] = wall_off.view_of(); let wall_cnt_s: [u64] = wall_cnt.view_of(); let wall_knd_s: [u8] = wall_knd.view_of()
+            for w_i in 0u64..nw {
+                let off = wall_off_s[w_i]
+                let cnt = wall_cnt_s[w_i]
+                let knd = wall_knd_s[w_i]
+                let wf = if knd == MP_WALL_OUTER { cfg.outer_wall_f } else { cfg.inner_wall_f }
+                if cnt < 3u64 { continue }
+                let sx = wrx[off].to_f64() * 0.001
+                let sy = wry[off].to_f64() * 0.001
+                let did_r = wi_emit_travel_and_retract(mut mp, cur_x, cur_y, cur_z, sx, sy, lz_mm, cfg, have_pos)
+                if did_r {
+                    wi_push_move(mut mp, sx, sy, lz_mm, cfg.retract_mm, cfg.retract_f, MP_UNRETRACT, li_u32)
+                }
+                cur_x = sx; cur_y = sy; cur_z = lz_mm; have_pos = true
+                if !have_box { min_xm = sx; max_xm = sx; min_ym = sy; max_ym = sy; have_box = true }
+                for k in 1u64..cnt {
+                    let nx = wrx[off + k].to_f64() * 0.001
+                    let ny = wry[off + k].to_f64() * 0.001
+                    let dx = nx - cur_x; let dy = ny - cur_y
+                    let dlen = std.f64.sqrt(dx * dx + dy * dy)
+                    if dlen > 1e-6 {
+                        wi_push_move(mut mp, nx, ny, lz_mm, dlen * e_per_mm, wf, knd, li_u32)
+                        cur_x = nx; cur_y = ny
+                        if nx < min_xm { min_xm = nx } else if nx > max_xm { max_xm = nx }
+                        if ny < min_ym { min_ym = ny } else if ny > max_ym { max_ym = ny }
+                    }
+                }
+                let cdx = sx - cur_x; let cdy = sy - cur_y
+                let clen = std.f64.sqrt(cdx * cdx + cdy * cdy)
+                if clen > 1e-6 {
+                    wi_push_move(mut mp, sx, sy, lz_mm, clen * e_per_mm, wf, knd, li_u32)
+                    cur_x = sx; cur_y = sy
+                    if sx < min_xm { min_xm = sx } else if sx > max_xm { max_xm = sx }
+                    if sy < min_ym { min_ym = sy } else if sy > max_ym { max_ym = sy }
+                }
+            }
+
+            let ne = emit_x0.len()
+            let ex0: [i64] = emit_x0.view_of(); let ey0: [i64] = emit_y0.view_of(); let ex1: [i64] = emit_x1.view_of(); let ey1: [i64] = emit_y1.view_of()
+            for e_i in 0u64..ne {
+                let ax = ex0[e_i].to_f64() * 0.001
+                let ay = ey0[e_i].to_f64() * 0.001
+                let bx = ex1[e_i].to_f64() * 0.001
+                let by = ey1[e_i].to_f64() * 0.001
+                let did_r = wi_emit_travel_and_retract(mut mp, cur_x, cur_y, cur_z, ax, ay, lz_mm, cfg, have_pos)
+                if did_r {
+                    wi_push_move(mut mp, ax, ay, lz_mm, cfg.retract_mm, cfg.retract_f, MP_UNRETRACT, li_u32)
+                }
+                cur_x = ax; cur_y = ay; cur_z = lz_mm; have_pos = true
+                let dx = bx - ax; let dy = by - ay
+                let dlen = std.f64.sqrt(dx * dx + dy * dy)
+                if dlen > 1e-6 {
+                    wi_push_move(mut mp, bx, by, lz_mm, dlen * e_per_mm, inf_feed, inf_kind, li_u32)
+                    cur_x = bx; cur_y = by
+                    if ax < min_xm { min_xm = ax } else if ax > max_xm { max_xm = ax }
+                    if ay < min_ym { min_ym = ay } else if ay > max_ym { max_ym = ay }
+                    if bx < min_xm { min_xm = bx } else if bx > max_xm { max_xm = bx }
+                    if by < min_ym { min_ym = by } else if by > max_ym { max_ym = by }
+                }
+            }
+            let tw3 = std.perf.now_ns()
+            motion_ns = motion_ns + (tw3 - tw2)
+        }
+    }
+
+    mp.wall_hash = wall_h
+    mp.infill_hash = inf_h
+    mp.wall_segs = w_segs
+    mp.infill_segs = i_segs
+    mp.walls_us = walls_ns.to_f64() / 1000.0
+    mp.infill_us = infill_ns.to_f64() / 1000.0
+    mp.motion_us = motion_ns.to_f64() / 1000.0
+    mp.min_x_mm = min_xm; mp.min_y_mm = min_ym; mp.max_x_mm = max_xm; mp.max_y_mm = max_ym
+    0i32
+}

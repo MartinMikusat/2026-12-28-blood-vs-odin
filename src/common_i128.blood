@@ -1,0 +1,203 @@
+namespace blood_slice
+
+@derive(Copy, Eq)
+pub struct I128 {
+    pub lo: u64,
+    pub hi: i64,
+}
+
+@derive(Copy, Eq)
+pub struct U128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+@inline
+pub fn i128_zero() -> I128 {
+    I128 { lo: 0u64, hi: 0i64 }
+}
+
+@inline
+pub fn i128_from_i64(v: i64) -> I128 {
+    let hi: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    I128 { lo: v.to_u64(), hi }
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_neg(a: I128) -> I128 {
+    if a.lo == 0u64 && a.hi == 0i64 {
+        return a
+    }
+    let nlo: u64 = 0u64 - a.lo
+    let carry: u64 = if nlo != 0u64 { 1u64 } else { 0u64 }
+    let nhi: i64 = ((0u64 - a.hi.to_u64()) - carry).to_i64()
+    I128 { lo: nlo, hi: nhi }
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_add(a: I128, b: I128) -> I128 {
+    let lo: u64 = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    let hi: i64 = (a.hi.to_u64() + b.hi.to_u64() + carry).to_i64()
+    I128 { lo, hi }
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_sub(a: I128, b: I128) -> I128 {
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    let lo: u64 = a.lo - b.lo
+    let hi: i64 = (a.hi.to_u64() - b.hi.to_u64() - borrow).to_i64()
+    I128 { lo, hi }
+}
+
+@inline
+pub fn i128_cmp(a: I128, b: I128) -> i8 {
+    if a.hi < b.hi { return -1i8 }
+    if a.hi > b.hi { return 1i8 }
+    if a.lo < b.lo { return -1i8 }
+    if a.lo > b.lo { return 1i8 }
+    0i8
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_mul_u64(a: u64, b: u64) -> I128 {
+    let a0: u64 = a & 0xffff_ffffu64
+    let a1: u64 = a >> 32u64
+    let b0: u64 = b & 0xffff_ffffu64
+    let b1: u64 = b >> 32u64
+    let p00: u64 = a0 * b0
+    let p01: u64 = a0 * b1
+    let p10: u64 = a1 * b0
+    let p11: u64 = a1 * b1
+    let mid1: u64 = (p00 >> 32u64) + (p01 & 0xffff_ffffu64)
+    let mid2: u64 = mid1 + (p10 & 0xffff_ffffu64)
+    let lo: u64 = (p00 & 0xffff_ffffu64) | (mid2 << 32u64)
+    let hi: u64 = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid2 >> 32u64)
+    I128 { lo, hi: hi.to_i64() }
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_mul_i64(a: i64, b: i64) -> I128 {
+    let neg_a: bool = a < 0i64
+    let neg_b: bool = b < 0i64
+    let ua: u64 = if neg_a { 0u64 - a.to_u64() } else { a.to_u64() }
+    let ub: u64 = if neg_b { 0u64 - b.to_u64() } else { b.to_u64() }
+    let p: I128 = i128_mul_u64(ua, ub)
+    if neg_a != neg_b && (p.lo != 0u64 || p.hi != 0i64) {
+        return i128_neg(p)
+    }
+    p
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_shl(a: I128, shift: u32) -> I128 {
+    if shift == 0u32 { return a }
+    if shift >= 128u32 { return i128_zero() }
+    let sh: u64 = shift.to_u64()
+    if shift >= 64u32 {
+        let s: u64 = sh - 64u64
+        return I128 { lo: 0u64, hi: (a.lo << s).to_i64() }
+    }
+    let r: u64 = 64u64 - sh
+    let hi_u: u64 = (a.hi.to_u64() << sh) | (a.lo >> r)
+    I128 { lo: a.lo << sh, hi: hi_u.to_i64() }
+}
+
+@inline
+@overflow(wrap)
+pub fn i128_shr_s(a: I128, shift: u32) -> I128 {
+    if shift == 0u32 { return a }
+    if shift >= 128u32 {
+        if a.hi < 0i64 {
+            return I128 { lo: 0xffff_ffff_ffff_ffffu64, hi: -1i64 }
+        }
+        return i128_zero()
+    }
+    let sh: u64 = shift.to_u64()
+    if shift >= 64u32 {
+        let s: i64 = (sh - 64u64).to_i64()
+        let lo_s: i64 = a.hi >> s
+        let hi_s: i64 = if a.hi < 0i64 { -1i64 } else { 0i64 }
+        return I128 { lo: lo_s.to_u64(), hi: hi_s }
+    }
+    let r: u64 = 64u64 - sh
+    let lo_u: u64 = (a.lo >> sh) | (a.hi.to_u64() << r)
+    I128 { lo: lo_u, hi: a.hi >> sh.to_i64() }
+}
+
+@inline
+@overflow(wrap)
+pub fn u128_abs(lo: u64, hi: i64) -> U128 {
+    if hi >= 0i64 { return U128 { lo, hi: hi.to_u64() } }
+    let nlo: u64 = 0u64 - lo
+    let carry: u64 = if nlo != 0u64 { 1u64 } else { 0u64 }
+    let nhi: u64 = (0u64 - hi.to_u64()) - carry
+    U128 { lo: nlo, hi: nhi }
+}
+
+@inline
+pub fn u128_cmp(a: U128, b: U128) -> i8 {
+    if a.hi < b.hi { return -1i8 }
+    if a.hi > b.hi { return 1i8 }
+    if a.lo < b.lo { return -1i8 }
+    if a.lo > b.lo { return 1i8 }
+    0i8
+}
+
+@inline
+@overflow(wrap)
+pub fn u128_sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    U128 { lo: a.lo - b.lo, hi: (a.hi - b.hi) - borrow }
+}
+
+@inline
+@overflow(wrap)
+pub fn orient_2d(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i8 {
+    let lim: i64 = 1_073_741_823i64
+    let mask: u64 = 0xffff_ffff_8000_0000u64
+    let chk: u64 = (ax + lim).to_u64() | (ay + lim).to_u64() | (bx + lim).to_u64() |
+                   (by + lim).to_u64() | (cx + lim).to_u64() | (cy + lim).to_u64()
+    if (chk & mask) == 0u64 {
+        let lhs: i64 = (ax - cx) * (by - cy)
+        let rhs: i64 = (ay - cy) * (bx - cx)
+        if lhs < rhs { return -1i8 }
+        if lhs > rhs { return 1i8 }
+        return 0i8
+    }
+    let lhs: I128 = i128_mul_i64(ax - cx, by - cy)
+    let rhs: I128 = i128_mul_i64(ay - cy, bx - cx)
+    i128_cmp(lhs, rhs)
+}
+
+@inline
+pub fn point_on_seg(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    let minx: i64 = if bx < ax { bx } else { ax }
+    let maxx: i64 = if bx < ax { ax } else { bx }
+    let miny: i64 = if by < ay { by } else { ay }
+    let maxy: i64 = if by < ay { ay } else { by }
+    px >= minx && px <= maxx && py >= miny && py <= maxy
+}
+
+test "common_i128 basics" {
+    let a = i128_mul_i64(-1_000_000_000_000i64, 1_000_000_000_000i64)
+    let b = i128_mul_i64(1_000_000_000_000i64, -1_000_000_000_000i64)
+    assert i128_cmp(a, b) == 0i8
+    assert i128_cmp(i128_add(a, i128_neg(b)), i128_zero()) == 0i8
+    assert orient_2d(0i64, 0i64, 10i64, 0i64, 0i64, 10i64) == 1i8
+    assert orient_2d(0i64, 0i64, 0i64, 10i64, 10i64, 0i64) == -1i8
+    assert orient_2d(0i64, 0i64, 2_000_000_000_000i64, 2_000_000_000_000i64, 1_000_000_000_000i64, 1_000_000_000_000i64) == 0i8
+    assert orient_2d(-1_073_741_823i64, -1_073_741_823i64, 1_073_741_824i64, -1_073_741_823i64, -1_073_741_823i64, 1_073_741_824i64) == 1i8
+    assert orient_2d(1_073_741_824i64, -1_073_741_823i64, -1_073_741_823i64, -1_073_741_823i64, -1_073_741_823i64, 1_073_741_824i64) == -1i8
+    assert orient_2d(0i64, 0i64, 1_073_741_825i64, 0i64, 0i64, 1_073_741_825i64) == 1i8
+    assert orient_2d(-1_073_741_824i64, 0i64, 1_073_741_824i64, 0i64, 0i64, 1i64) == 1i8
+    let neg_one = i128_from_i64(-1i64)
+    let shifted = i128_shr_s(neg_one, 10u32)
+    assert shifted.hi == -1i64 && shifted.lo == 0xffff_ffff_ffff_ffffu64
+}

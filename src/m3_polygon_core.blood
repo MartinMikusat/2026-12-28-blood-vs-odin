@@ -1,0 +1,188 @@
+namespace blood_slice
+
+pub struct PolyCanonResult {
+    pub px: Vec<i64>,
+    pub py: Vec<i64>,
+    pub offset: Vec<u64>,
+    pub count: Vec<u64>,
+    pub area_lo: Vec<u64>,
+    pub area_hi: Vec<i64>,
+    pub rot: Vec<u64>,
+    pub is_canonical: bool,
+    pub hash: u64,
+    pub error: i32,
+}
+
+pub fn PolyCanonResult.new() -> PolyCanonResult {
+    PolyCanonResult {
+        px: Vec.new<i64>(), py: Vec.new<i64>(),
+        offset: Vec.new<u64>(), count: Vec.new<u64>(),
+        area_lo: Vec.new<u64>(), area_hi: Vec.new<i64>(),
+        rot: Vec.new<u64>(), is_canonical: false, hash: 0u64, error: 0i32,
+    }
+}
+
+fn p_validate_set(in_px: [i64], in_py: [i64], in_offset: [u64], in_count: [u64], max_pts: u64, max_paths: u64) -> i32 {
+    let n_pts = in_px.len()
+    let n_paths = in_offset.len()
+    if in_py.len() != n_pts || in_count.len() != n_paths { return 1i32 }
+    if n_pts > max_pts || n_paths > max_paths { return 2i32 }
+    if n_paths == 0u64 && n_pts != 0u64 { return 1i32 }
+    let limit = MAX_PLANAR_UM
+    let expected: u64 = 0u64
+    for pi in 0u64..n_paths {
+        let off = in_offset[pi]
+        let cnt = in_count[pi]
+        if off != expected || cnt < 3u64 || expected > n_pts || cnt > n_pts - expected { return 1i32 }
+        let prev_x = in_px[off + cnt - 1u64]
+        let prev_y = in_py[off + cnt - 1u64]
+        for k in 0u64..cnt {
+            let x = in_px[off + k]; let y = in_py[off + k]
+            if x < -limit || x > limit || y < -limit || y > limit { return 4i32 }
+            if x == prev_x && y == prev_y { return 1i32 }
+            prev_x = x; prev_y = y
+        }
+        expected = expected + cnt
+    }
+    if expected != n_pts { return 1i32 }
+    0i32
+}
+
+fn p_path_area_2(in_px: [i64], in_py: [i64], offset: u64, count: u64) -> I128 {
+    if count == 0u64 { return i128_zero() }
+    let prev_x = in_px[offset + count - 1u64]
+    let prev_y = in_py[offset + count - 1u64]
+    let acc = i128_zero()
+    for k in 0u64..count {
+        let x = in_px[offset + k]; let y = in_py[offset + k]
+        let t1 = i128_mul_i64(prev_x, y)
+        let t2 = i128_mul_i64(prev_y, x)
+        acc = i128_add(acc, i128_sub(t1, t2))
+        prev_x = x; prev_y = y
+    }
+    acc
+}
+
+fn p_min_rotation(in_px: [i64], in_py: [i64], offset: u64, count: u64) -> u64 {
+    if count < 2u64 { return 0u64 }
+    let first: u64 = 0u64
+    let second: u64 = 1u64
+    let off: u64 = 0u64
+    while first < count && second < count && off < count {
+        let ai = if first + off >= count { first + off - count } else { first + off }
+        let bi = if second + off >= count { second + off - count } else { second + off }
+        let ax = in_px[offset + ai]; let ay = in_py[offset + ai]
+        let bx = in_px[offset + bi]; let by = in_py[offset + bi]
+        if ax == bx && ay == by {
+            off = off + 1u64
+            continue
+        }
+        if ax < bx || (ax == bx && ay < by) {
+            second = second + off + 1u64
+            if second == first { second = second + 1u64 }
+        } else {
+            first = first + off + 1u64
+            if first == second { first = first + 1u64 }
+        }
+        off = 0u64
+    }
+    if first < second { first } else { second }
+}
+
+fn p_path_less(
+    in_px: [i64], in_py: [i64], in_offset: [u64], in_count: [u64],
+    rot: [u64], area_lo: [u64], area_hi: [i64], ia: u64, ib: u64,
+) -> bool {
+    let off_a = in_offset[ia]; let cnt_a = in_count[ia]; let rot_a = rot[ia]
+    let off_b = in_offset[ib]; let cnt_b = in_count[ib]; let rot_b = rot[ib]
+    let lim = if cnt_b < cnt_a { cnt_b } else { cnt_a }
+    for k in 0u64..lim {
+        let ka = if rot_a + k >= cnt_a { rot_a + k - cnt_a } else { rot_a + k }
+        let kb = if rot_b + k >= cnt_b { rot_b + k - cnt_b } else { rot_b + k }
+        let ax = in_px[off_a + ka]; let ay = in_py[off_a + ka]
+        let bx = in_px[off_b + kb]; let by = in_py[off_b + kb]
+        if ax != bx { return ax < bx }
+        if ay != by { return ay < by }
+    }
+    if cnt_a != cnt_b { return cnt_a < cnt_b }
+    i128_cmp(I128 { lo: area_lo[ia], hi: area_hi[ia] }, I128 { lo: area_lo[ib], hi: area_hi[ib] }) < 0i8
+}
+
+@overflow(wrap)
+pub fn m3_polygon_canonicalize(
+    in_px: [i64], in_py: [i64], in_offset: [u64], in_count: [u64],
+    max_pts: u64, max_paths: u64, mut out: PolyCanonResult,
+) -> i32 {
+    out.px.clear(); out.py.clear(); out.offset.clear(); out.count.clear()
+    out.area_lo.clear(); out.area_hi.clear(); out.rot.clear()
+    out.is_canonical = false; out.hash = 0u64; out.error = 0i32
+    let verr = p_validate_set(in_px, in_py, in_offset, in_count, max_pts, max_paths)
+    if verr != 0i32 { out.error = verr; return verr }
+
+    let n_pts = in_px.len()
+    let n_paths = in_offset.len()
+    let is_canon = true
+    let sort_idx = Vec.with_capacity<u32>(n_paths)
+    for pi in 0u64..n_paths {
+        let off = in_offset[pi]; let cnt = in_count[pi]
+        let r = p_min_rotation(in_px, in_py, off, cnt)
+        if r != 0u64 { is_canon = false }
+        let area = p_path_area_2(in_px, in_py, off, cnt)
+        if area.lo == 0u64 && area.hi == 0i64 { is_canon = false }
+        out.rot.push(r)
+        out.area_lo.push(area.lo)
+        out.area_hi.push(area.hi)
+        sort_idx.push(pi.to_u32())
+        if pi > 0u64 && p_path_less(in_px, in_py, in_offset, in_count, out.rot, out.area_lo, out.area_hi, pi, pi - 1u64) {
+            is_canon = false
+        }
+    }
+    if n_paths >= 2u64 {
+        sort_idx.sort_by { (a: u32, b: u32) -> std.Ordering =>
+            let ia = a.to_u64(); let ib = b.to_u64()
+            if p_path_less(in_px, in_py, in_offset, in_count, out.rot, out.area_lo, out.area_hi, ia, ib) {
+                .Less
+            } else if p_path_less(in_px, in_py, in_offset, in_count, out.rot, out.area_lo, out.area_hi, ib, ia) {
+                .Greater
+            } else {
+                a.cmp(b)
+            }
+        }
+    }
+    let write: u64 = 0u64
+    for oi in 0u64..n_paths {
+        let pi = sort_idx[oi].to_u64()
+        let off = in_offset[pi]; let cnt = in_count[pi]; let r = out.rot[pi]
+        out.offset.push(write); out.count.push(cnt)
+        for k in 0u64..cnt {
+            let rk = if r + k >= cnt { r + k - cnt } else { r + k }
+            out.px.push(in_px[off + rk]); out.py.push(in_py[off + rk])
+        }
+        write = write + cnt
+    }
+    let h = FNV_OFFSET
+    h = (h ^ n_paths) * FNV_PRIME
+    for oi in 0u64..n_paths {
+        h = (h ^ out.offset[oi]) * FNV_PRIME
+        h = (h ^ out.count[oi]) * FNV_PRIME
+    }
+    h = (h ^ n_pts) * FNV_PRIME
+    for i in 0u64..n_pts {
+        h = (h ^ out.px[i].to_u64()) * FNV_PRIME
+        h = (h ^ out.py[i].to_u64()) * FNV_PRIME
+    }
+    out.is_canonical = is_canon
+    out.hash = h
+    0i32
+}
+
+test "m3_polygon_core canonicalize" {
+    let px: [i64; 8] = [10i64, 10i64, 0i64, 0i64, 20i64, 30i64, 30i64, 20i64]
+    let py: [i64; 8] = [10i64, 0i64, 0i64, 10i64, 0i64, 0i64, 10i64, 10i64]
+    let off: [u64; 2] = [0u64, 4u64]
+    let cnt: [u64; 2] = [4u64, 4u64]
+    let out = PolyCanonResult.new()
+    assert m3_polygon_canonicalize(px, py, off, cnt, 100u64, 10u64, mut out) == 0i32
+    assert !out.is_canonical
+    assert out.px[0] == 0i64 && out.py[0] == 0i64
+}

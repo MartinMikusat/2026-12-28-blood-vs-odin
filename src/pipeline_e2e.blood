@@ -1,0 +1,379 @@
+namespace blood_slice
+
+// Straight-line end-to-end STL -> M1+Topo (e32) -> M2 Regions -> Walls/Skins/Infill
+// -> Klipper G-code -> Klipper look-ahead Toolpath planner pipeline.
+
+pub struct E2eGcodeSummary {
+    pub geom_hash: u64,
+    pub regions_hash: u64,
+    pub wall_hash: u64,
+    pub infill_hash: u64,
+    pub gcode_hash: u64,
+    pub toolpath_hash: u64,
+    pub gcode_bytes: u64,
+    pub gcode_cmds: u64,
+    pub wall_segs: u64,
+    pub infill_segs: u64,
+    pub tp_moves: u64,
+    pub tp_deposits: u64,
+    pub print_time_us: u64,
+    pub regions_cnt: u64,
+    pub holes_cnt: u64,
+    pub m1_topo_us: f64,
+    pub regions_us: f64,
+    pub walls_us: f64,
+    pub infill_us: f64,
+    pub motion_us: f64,
+    pub gcode_us: f64,
+    pub toolpath_us: f64,
+    pub total_us: f64,
+}
+
+@overflow(wrap)
+fn e2e_hash_regions(rb: RbResult) -> u64 {
+    let h = FNV_OFFSET
+    h = fnv_u64_le(h, rb.layers.len())
+    h = fnv_u64_le(h, rb.regions.len())
+    h = fnv_u64_le(h, rb.hole_count)
+    for c in rb.contours {
+        h = fnv_i64_le(h, c.min_x)
+        h = fnv_i64_le(h, c.min_y)
+        h = fnv_u32_le(h, c.parent)
+        h = fnv_u8(h, c.role)
+    }
+    h
+}
+
+pub fn run_gcode_pipeline(
+    fixture: str,
+    m: Mesh,
+    step: i64,
+    iters: u64,
+    threads: u64,
+    direct: bool,
+    simplify: bool,
+    simp_tol_um: f64,
+    simp_algo: i32,
+    no_hash: bool,
+    tp_par: bool,
+) -> i32 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sched = make_schedule(m, step)
+    let layer_n = sched.layer_z.len()
+    let cfg = SliceConfig.default(step)
+
+    let ws = E32Workspace.new()
+    let topo = TopoResult.new()
+    let rb = RbResult.new()
+    let mp = MotionPlan.new()
+    let gc = GcodeResult.new()
+    let witp_pool = WiTpPool.new()
+    let lpo = Vec.new<u32>()
+    let lpc = Vec.new<u32>()
+    let vx = Vec.new<i64>()
+    let vy = Vec.new<i64>()
+    let vdeg = Vec.new<u32>()
+    let pk = Vec.new<u8>()
+    let pvo = Vec.new<u32>()
+    let pvc = Vec.new<u32>()
+    let pso = Vec.new<u32>()
+    let psc = Vec.new<u32>()
+    let palo = Vec.new<u64>()
+    let pahi = Vec.new<i64>()
+    let pw = Vec.new<i8>()
+
+    let m1_t_samples = Vec.new<f64>()
+    let simp_samples = Vec.new<f64>()
+    let reg_samples = Vec.new<f64>()
+    let wall_samples = Vec.new<f64>()
+    let inf_samples = Vec.new<f64>()
+    let mot_samples = Vec.new<f64>()
+    let gc_samples = Vec.new<f64>()
+    let tp_samples = Vec.new<f64>()
+    let tot_samples = Vec.new<f64>()
+    let svx = Vec.new<i64>()
+    let svy = Vec.new<i64>()
+
+    let geom_h: u64 = 0u64
+    let reg_h: u64 = 0u64
+    let tp_h: u64 = 0u64
+    let tp_moves: u64 = 0u64
+    let tp_deps: u64 = 0u64
+    let print_time_us: u64 = 0u64
+    let gcode_bytes_out: u64 = 0u64
+    let simp_paths: u64 = 0u64
+    let simp_rb: u64 = 0u64
+    let rb_rc: i32 = 0i32
+
+    let total_runs = if iters == 0u64 { 1u64 } else { iters }
+    for ri in 0u64..total_runs {
+        let t0 = std.perf.now_ns()
+        let er = if threads > 1u64 {
+            e32_slice_to_topo_par(m, sched, threads, mut ws, mut topo)
+        } else {
+            e32_slice_to_topo(m, sched, mut ws, mut topo)
+        }
+        if er.0 != 0i32 {
+            std.sys.Stdio.eprintln("gcode: e32 failed rc=${er.0}")
+            return 1i32
+        }
+        let t1 = std.perf.now_ns()
+
+        // Flatten TopoResult SoA views for m2_regions_build + walls_infill.
+        lpo.clear(); lpc.clear()
+        for l in topo.layers {
+            lpo.push(l.path_offset.to_u32())
+            lpc.push(l.path_count)
+        }
+        let nv = topo.vertices.len()
+        vx.clear(); vy.clear()
+        vx.reserve(nv); vy.reserve(nv)
+        if simplify {
+            vdeg.clear(); vdeg.reserve(nv)
+            for v in topo.vertices {
+                vx.push(v.x); vy.push(v.y); vdeg.push(v.degree)
+            }
+        } else {
+            for v in topo.vertices {
+                vx.push(v.x); vy.push(v.y)
+            }
+        }
+        pk.clear(); pvo.clear(); pvc.clear(); pso.clear(); psc.clear(); palo.clear(); pahi.clear(); pw.clear()
+        let np = topo.paths.len()
+        pk.reserve(np); pvo.reserve(np); pvc.reserve(np); palo.reserve(np); pahi.reserve(np); pw.reserve(np)
+        if simplify {
+            pso.reserve(np); psc.reserve(np)
+            for p in topo.paths {
+                pk.push(p.kind)
+                pvo.push(p.vertex_offset.to_u32())
+                pvc.push(p.vertex_count)
+                pso.push(p.segment_offset.to_u32())
+                psc.push(p.segment_count)
+                palo.push(p.area_lo)
+                pahi.push(p.area_hi)
+                pw.push(p.winding)
+            }
+        } else {
+            for p in topo.paths {
+                pk.push(p.kind)
+                pvo.push(p.vertex_offset.to_u32())
+                pvc.push(p.vertex_count)
+                palo.push(p.area_lo)
+                pahi.push(p.area_hi)
+                pw.push(p.winding)
+            }
+        }
+        let ts0 = std.perf.now_ns()
+        let use_vx: [i64] = vx
+        let use_vy: [i64] = vy
+        let use_pvo: [u32] = pvo
+        let use_pvc: [u32] = pvc
+        let use_palo: [u64] = palo
+        let use_pahi: [i64] = pahi
+        let use_pw: [i8] = pw
+        let use_pvidx: [u32] = topo.path_verts
+        let sctx = if simplify && threads > 1u64 && lpo.len() >= 16u64 {
+            let sr = m2_simplify_all_par(lpo, lpc, vx, vy, vdeg, pk, pvo, pvc, pso, psc, palo, pahi, pw, topo.path_verts, topo.path_segs, simp_algo, simp_tol_um, threads)
+            if sr.0 != 0i32 {
+                std.sys.Stdio.eprintln("gcode: m2_simplify_all_par failed rc=${sr.0}")
+                return 1i32
+            }
+            sr.1
+        } else if simplify {
+            let sc = prepare_simp_ctx(topo, simp_algo, simp_tol_um)
+            let src = m2_simplify_all(mut sc)
+            if src != 0i32 {
+                std.sys.Stdio.eprintln("gcode: m2_simplify_all failed rc=${src}")
+                return 1i32
+            }
+            sc
+        } else {
+            SimpCtx.new()
+        }
+        if simplify {
+            simp_paths = sctx.out_simplified_paths
+            simp_rb = sctx.out_rolled_back_layers
+            svx.clear(); svy.clear()
+            let tv = sctx.out_total_verts
+            svx.reserve(tv); svy.reserve(tv)
+            for k in 0u64..tv {
+                let ov = sctx.out_layer_verts[k].to_u64()
+                svx.push(vx[ov]); svy.push(vy[ov])
+            }
+            use_vx = svx
+            use_vy = svy
+            use_pvo = sctx.out_path_v_offset
+            use_pvc = sctx.out_path_v_count
+            use_palo = sctx.out_path_area_lo
+            use_pahi = sctx.out_path_area_hi
+            use_pw = sctx.out_path_winding
+            use_pvidx = sctx.out_vidx
+        }
+        let ts1 = std.perf.now_ns()
+        rb_rc = m2_regions_build_par(lpo, lpc, use_vx, use_vy, pk, use_pvo, use_pvc, use_palo, use_pahi, use_pw, use_pvidx, threads, mut rb)
+        if rb_rc != 0i32 {
+            // Non-fatal fallback on edge-touching geometry: build flat outer-only regions.
+            rb.contours.clear(); rb.layers.clear(); rb.regions.clear(); rb.region_contour_indices.clear()
+            rb.hole_count = 0u64
+            let n_l = lpo.len()
+            for li in 0u64..n_l {
+                let ps = lpo[li].to_u64()
+                let pc = lpc[li].to_u64()
+                let c_start = rb.contours.len()
+                let r_start = rb.regions.len()
+                for k in 0u64..pc {
+                    let p_idx = ps + k
+                    if pk[p_idx] != 1u8 || pvc[p_idx] < 3u32 { continue }
+                    let ci = rb.contours.len().to_u32()
+                    let r_idx = rb.regions.len()
+                    rb.contours.push(RbContour {
+                        min_x: 0i64, min_y: 0i64, max_x: 0i64, max_y: 0i64,
+                        path_idx: p_idx.to_u32(), parent: 0xffff_ffffu32, region_idx: r_idx.to_u32(),
+                        depth: 0u32, role: 1u8, reverse: 0u8, area_lo: 0u64, area_hi: 0u64,
+                    })
+                    rb.regions.push(RbRegion {
+                        area_lo: 0u64, area_hi: 0u64, outer_contour: ci,
+                        contour_offset: rb.region_contour_indices.len().to_u32(),
+                        contour_count: 1u32, layer_idx: li.to_u32(),
+                    })
+                    rb.region_contour_indices.push(ci)
+                }
+                rb.layers.push(RbLayer {
+                    contour_offset: c_start.to_u32(),
+                    contour_count: (rb.contours.len() - c_start).to_u32(),
+                    region_offset: r_start.to_u32(),
+                    region_count: (rb.regions.len() - r_start).to_u32(),
+                })
+            }
+        }
+        let t2 = std.perf.now_ns()
+
+        let tp = TpPath.new(64u64, TpLimits.default(), false, false)
+        let gc_us: f64 = 0.0
+        let tp_us: f64 = 0.0
+        let t3: u64 = 0u64
+        let t5: u64 = 0u64
+        if direct && threads > 1u64 {
+            let st = if tp_par {
+                run_wi_tp_stream_par(sched.layer_z, use_vx, use_vy, use_pvo, use_pvc, use_pvidx, rb, cfg, threads, no_hash, mut witp_pool, mut mp, mut tp)
+            } else {
+                run_wi_direct_stream_par(sched.layer_z, use_vx, use_vy, use_pvo, use_pvc, use_pvidx, rb, cfg, threads, no_hash, mut witp_pool, mut mp, mut tp)
+            }
+            mp.walls_us = st.0
+            mp.infill_us = st.1
+            mp.motion_us = st.2
+            tp_us = st.3
+            gcode_bytes_out = 0u64
+            gc.cmd_count = 0u64
+            gc.gcode_hash = FNV_OFFSET
+            t3 = std.perf.now_ns()
+            t5 = t3
+        } else if !direct && threads > 1u64 && rb.layers.len() >= 16u64 {
+            let sg = run_wi_gcode_stream_par(sched.layer_z, use_vx, use_vy, use_pvo, use_pvc, use_pvidx, rb, cfg, threads, no_hash, mut witp_pool, mut mp, layer_n.to_u32(), mut gc, mut tp)
+            mp.walls_us = sg.0
+            mp.infill_us = sg.1
+            mp.motion_us = sg.2
+            gc_us = sg.3
+            tp_us = sg.4
+            gcode_bytes_out = sg.5
+            t3 = std.perf.now_ns()
+            t5 = t3
+        } else {
+            let wrc = wi_generate_motion_plan_par(sched.layer_z, use_vx, use_vy, use_pvo, use_pvc, use_pvidx, rb, cfg, threads, no_hash, mut mp)
+            if wrc != 0i32 {
+                std.sys.Stdio.eprintln("gcode: wi_generate_motion_plan failed rc=${wrc}")
+                return 1i32
+            }
+            t3 = std.perf.now_ns()
+
+            if direct {
+                let td0 = std.perf.now_ns()
+                let hdr: str = "G21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n"
+                tp_feed(mut tp, hdr)
+                let last_f_i: i64 = -1i64
+                let n_m = mp.x.len()
+                let mk_ro: [u8] = mp.kind.view_of()
+                let mx_ro: [f64] = mp.x.view_of()
+                let my_ro: [f64] = mp.y.view_of()
+                let mz_ro: [f64] = mp.z.view_of()
+                let me_ro: [f64] = mp.e.view_of()
+                let mf_ro: [f64] = mp.f.view_of()
+                for mi in 0u64..n_m {
+                    last_f_i = tp_direct_submit(mut tp, mk_ro[mi], mx_ro[mi], my_ro[mi], mz_ro[mi], me_ro[mi], mf_ro[mi], last_f_i)
+                }
+                tp_finish(mut tp)
+                let td1 = std.perf.now_ns()
+                gcode_bytes_out = 0u64
+                gc.cmd_count = 0u64
+                gc.gcode_hash = FNV_OFFSET
+                tp_us = (td1 - td0).to_f64() / 1000.0
+            } else {
+                let grc_t = gc_emit_klipper_par_and_feed(mp, layer_n.to_u32(), threads, mut gc, true, mut tp)
+                if grc_t.0 != 0i32 {
+                    std.sys.Stdio.eprintln("gcode: gc_emit_klipper failed rc=${grc_t.0}")
+                    return 1i32
+                }
+                gcode_bytes_out = grc_t.1
+                gc_us = grc_t.2
+                tp_us = grc_t.3
+            }
+            t5 = std.perf.now_ns()
+        }
+
+        if ri == 0u64 {
+            geom_h = if no_hash { 0u64 } else { hash_topo_geom(topo) }
+            reg_h = if no_hash { 0u64 } else { e2e_hash_regions(rb) }
+            tp_h = tp_hash(tp)
+            tp_moves = tp.count
+            tp_deps = tp.deposits.len()
+            let pt_f = tp.cursor_time * 1_000_000.0
+            print_time_us = if pt_f > 0.0 { pt_f.to_i64().to_u64() } else { 0u64 }
+        }
+        m1_t_samples.push((t1 - t0).to_f64() / 1000.0)
+        simp_samples.push((ts1 - ts0).to_f64() / 1000.0)
+        reg_samples.push((t2 - ts1).to_f64() / 1000.0)
+        wall_samples.push(mp.walls_us)
+        inf_samples.push(mp.infill_us)
+        mot_samples.push(mp.motion_us)
+        gc_samples.push(gc_us)
+        tp_samples.push(tp_us)
+        tot_samples.push((t5 - t0).to_f64() / 1000.0)
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("gcode fixture=")
+    b.push_str(fixture)
+    b.push_str(" layers="); b.push_u64(layer_n)
+    b.push_str(" rb_rc="); b.push_i64(rb_rc.to_i64())
+    if simplify {
+        b.push_str(" simp_paths="); b.push_u64(simp_paths)
+        b.push_str(" simp_rb="); b.push_u64(simp_rb)
+    }
+    b.push_str(" regions="); b.push_u64(rb.regions.len())
+    b.push_str(" holes="); b.push_u64(rb.hole_count)
+    b.push_str(" wall_segs="); b.push_u64(mp.wall_segs)
+    b.push_str(" infill_segs="); b.push_u64(mp.infill_segs)
+    b.push_str(" gcode_bytes="); b.push_u64(gcode_bytes_out)
+    b.push_str(" gcode_cmds="); b.push_u64(gc.cmd_count)
+    b.push_str(" tp_moves="); b.push_u64(tp_moves)
+    b.push_str(" print_time_us="); b.push_u64(print_time_us)
+    b.push_str(" geom_hash="); push_hex64(mut b, geom_h)
+    b.push_str(" reg_hash="); push_hex64(mut b, reg_h)
+    b.push_str(" wall_hash="); push_hex64(mut b, mp.wall_hash)
+    b.push_str(" infill_hash="); push_hex64(mut b, mp.infill_hash)
+    b.push_str(" gcode_hash="); push_hex64(mut b, gc.gcode_hash)
+    b.push_str(" tp_hash="); push_hex64(mut b, tp_h)
+    b.push_str(" m1_topo_us="); push_fixed3(mut b, median_f64(mut m1_t_samples))
+    if simplify {
+        b.push_str(" simp_us="); push_fixed3(mut b, median_f64(mut simp_samples))
+    }
+    b.push_str(" regions_us="); push_fixed3(mut b, median_f64(mut reg_samples))
+    b.push_str(" walls_us="); push_fixed3(mut b, median_f64(mut wall_samples))
+    b.push_str(" infill_us="); push_fixed3(mut b, median_f64(mut inf_samples))
+    b.push_str(" motion_us="); push_fixed3(mut b, median_f64(mut mot_samples))
+    b.push_str(" gcode_us="); push_fixed3(mut b, median_f64(mut gc_samples))
+    b.push_str(" toolpath_us="); push_fixed3(mut b, median_f64(mut tp_samples))
+    b.push_str(" total_us="); push_fixed3(mut b, median_f64(mut tot_samples))
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of())?
+    0i32
+}

@@ -1,0 +1,9 @@
+.blood/
+build/
+.DS_Store
+*.dSYM/
+*.profraw
+*.profdata
+*.tmp
+pgo_asg/
+pgo_blood/

@@ -1,0 +1,835 @@
+namespace blood_slice
+
+fn median_f64(mut xs: Vec<f64>) -> f64 {
+    xs.sort()
+    let n = xs.len()
+    if n == 0u64 { return 0.0 }
+    (xs[(n - 1u64) / 2u64] + xs[n / 2u64]) * 0.5
+}
+
+fn push_hex64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_str("0x")
+    let hex: [u8] = "0123456789abcdef"
+    for shift_i in 0u64..16u64 {
+        let shift = (15u64 - shift_i) * 4u64
+        let nib = ((v >> shift) & 0xfu64)
+        b.push_byte(hex[nib])
+    }
+}
+
+fn push_fixed3(mut b: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    if neg { b.push_byte(45u8) }
+    let mag = if neg { -v } else { v }
+    let scaled = std.f64.round(mag * 1000.0).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if frac < 100u64 { b.push_byte(48u8) }
+    if frac < 10u64 { b.push_byte(48u8) }
+    b.push_u64(frac)
+}
+
+fn fill_zero_u32(mut v: Vec<u32>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0u32) }
+}
+fn fill_zero_u64(mut v: Vec<u64>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0u64) }
+}
+fn fill_zero_i64(mut v: Vec<i64>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0i64) }
+}
+fn fill_zero_i32(mut v: Vec<i32>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0i32) }
+}
+fn fill_zero_i8(mut v: Vec<i8>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0i8) }
+}
+fn fill_zero_u8(mut v: Vec<u8>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0u8) }
+}
+fn fill_zero_f64(mut v: Vec<f64>, n: u64) {
+    v.clear()
+    for _ in 0u64..n { v.push(0.0) }
+}
+
+pub fn prepare_simp_ctx(topo: TopoResult, algo: i32, tol_um: f64) -> SimpCtx {
+    let ctx = SimpCtx.new()
+    ctx.algorithm = algo
+    ctx.tol_sq = tol_um * tol_um
+    ctx.max_area_um2 = tol_um * tol_um * 4.0
+    ctx.max_chord_sq = tol_um * tol_um
+
+    let n_layers = topo.layers.len()
+    let n_verts = topo.vertices.len()
+    let n_paths = topo.paths.len()
+    let n_vidx = topo.path_verts.len()
+    let n_sidx = topo.path_segs.len()
+
+    let max_loop_v: u64 = 16u64
+    let max_layer_p: u64 = 1u64
+    let max_layer_e: u64 = 1u64
+
+    ctx.layer_path_offset.reserve(n_layers)
+    ctx.layer_path_count.reserve(n_layers)
+    for l in topo.layers {
+        ctx.layer_path_offset.push(l.path_offset.to_u32())
+        ctx.layer_path_count.push(l.path_count)
+        let pc = l.path_count.to_u64()
+        if pc > max_layer_p { max_layer_p = pc }
+        let le: u64 = 0u64
+        let ps = l.path_offset
+        for k in 0u64..pc {
+            let pp = topo.paths[ps + k]
+            let vc = pp.vertex_count.to_u64()
+            if vc > max_loop_v { max_loop_v = vc }
+            if pp.kind == 1u8 { le = le + vc }
+        }
+        if le > max_layer_e { max_layer_e = le }
+    }
+
+    ctx.vert_x.reserve(n_verts)
+    ctx.vert_y.reserve(n_verts)
+    ctx.vert_degree.reserve(n_verts)
+    for v in topo.vertices {
+        ctx.vert_x.push(v.x)
+        ctx.vert_y.push(v.y)
+        ctx.vert_degree.push(v.degree)
+    }
+
+    ctx.path_kind.reserve(n_paths)
+    ctx.path_v_offset.reserve(n_paths)
+    ctx.path_v_count.reserve(n_paths)
+    ctx.path_s_offset.reserve(n_paths)
+    ctx.path_s_count.reserve(n_paths)
+    ctx.in_path_area_lo.reserve(n_paths)
+    ctx.in_path_area_hi.reserve(n_paths)
+    ctx.in_path_winding.reserve(n_paths)
+    for p in topo.paths {
+        ctx.path_kind.push(p.kind)
+        ctx.path_v_offset.push(p.vertex_offset.to_u32())
+        ctx.path_v_count.push(p.vertex_count)
+        ctx.path_s_offset.push(p.segment_offset.to_u32())
+        ctx.path_s_count.push(p.segment_count)
+        ctx.in_path_area_lo.push(p.area_lo)
+        ctx.in_path_area_hi.push(p.area_hi)
+        ctx.in_path_winding.push(p.winding)
+    }
+    ctx.in_path_vidx = topo.path_verts.clone()
+    ctx.in_path_sidx = topo.path_segs.clone()
+
+    let vidx_cap = if n_vidx > 0u64 { n_vidx } else { 1u64 }
+    let sidx_cap = if n_sidx > 0u64 { n_sidx } else { 1u64 }
+    fill_zero_u32(mut ctx.out_path_v_offset, n_paths)
+    fill_zero_u32(mut ctx.out_path_v_count, n_paths)
+    fill_zero_u32(mut ctx.out_path_s_offset, n_paths)
+    fill_zero_u32(mut ctx.out_path_s_count, n_paths)
+    fill_zero_u64(mut ctx.out_path_area_lo, n_paths)
+    fill_zero_i64(mut ctx.out_path_area_hi, n_paths)
+    fill_zero_i8(mut ctx.out_path_winding, n_paths)
+    fill_zero_u32(mut ctx.out_vidx, vidx_cap)
+    fill_zero_u32(mut ctx.out_sidx, sidx_cap)
+    fill_zero_u32(mut ctx.out_layer_v_start, n_layers)
+    fill_zero_u32(mut ctx.out_layer_v_count, n_layers)
+    fill_zero_u32(mut ctx.out_layer_vidx_start, n_layers)
+    fill_zero_u32(mut ctx.out_layer_vidx_count, n_layers)
+    fill_zero_u32(mut ctx.out_layer_sidx_start, n_layers)
+    fill_zero_u32(mut ctx.out_layer_sidx_count, n_layers)
+    fill_zero_u32(mut ctx.out_layer_verts, vidx_cap)
+    fill_zero_u8(mut ctx.out_layer_rolled_back, n_layers)
+
+    fill_zero_f64(mut ctx.pts_x, max_loop_v)
+    fill_zero_f64(mut ctx.pts_y, max_loop_v)
+    fill_zero_u8(mut ctx.keep, max_loop_v)
+    fill_zero_u64(mut ctx.stack_lo, max_loop_v)
+    fill_zero_u64(mut ctx.stack_hi, max_loop_v)
+    fill_zero_i32(mut ctx.link_prev, max_loop_v)
+    fill_zero_i32(mut ctx.link_next, max_loop_v)
+    fill_zero_i32(mut ctx.link_pos, max_loop_v)
+    fill_zero_f64(mut ctx.heap_area, max_loop_v)
+    fill_zero_i32(mut ctx.heap_idx, max_loop_v)
+    fill_zero_u32(mut ctx.v_seen, n_verts)
+    fill_zero_u32(mut ctx.v_remap, n_verts)
+    fill_zero_i64(mut ctx.orig_min_x, max_layer_p)
+    fill_zero_i64(mut ctx.orig_min_y, max_layer_p)
+    fill_zero_i64(mut ctx.orig_max_x, max_layer_p)
+    fill_zero_i64(mut ctx.orig_max_y, max_layer_p)
+    fill_zero_i64(mut ctx.prop_min_x, max_layer_p)
+    fill_zero_i64(mut ctx.prop_min_y, max_layer_p)
+    fill_zero_i64(mut ctx.prop_max_x, max_layer_p)
+    fill_zero_i64(mut ctx.prop_max_y, max_layer_p)
+    fill_zero_u32(mut ctx.sort_idx, max_layer_p)
+    fill_zero_i64(mut ctx.edge_min_x, max_layer_e)
+    fill_zero_i64(mut ctx.edge_max_x, max_layer_e)
+    fill_zero_i64(mut ctx.edge_min_y, max_layer_e)
+    fill_zero_i64(mut ctx.edge_max_y, max_layer_e)
+    fill_zero_i64(mut ctx.edge_ax, max_layer_e)
+    fill_zero_i64(mut ctx.edge_ay, max_layer_e)
+    fill_zero_i64(mut ctx.edge_bx, max_layer_e)
+    fill_zero_i64(mut ctx.edge_by, max_layer_e)
+    fill_zero_u32(mut ctx.edge_path, max_layer_e)
+    fill_zero_u32(mut ctx.edge_local, max_layer_e)
+    fill_zero_u8(mut ctx.edge_mod, max_layer_e)
+    fill_zero_u32(mut ctx.edge_order, max_layer_e)
+    ctx
+}
+
+fn hash_simp_output(topo: TopoResult, ctx: SimpCtx) -> u64 {
+    let h = FNV_OFFSET
+    let n_layers = topo.layers.len()
+    for li in 0u64..n_layers {
+        let l = topo.layers[li]
+        h = fnv_u64_le(h, ctx.out_layer_v_start[li].to_u64())
+        h = fnv_u32_le(h, ctx.out_layer_v_count[li])
+        h = fnv_u64_le(h, l.path_offset)
+        h = fnv_u32_le(h, l.path_count)
+    }
+    for li in 0u64..n_layers {
+        let vs = ctx.out_layer_v_start[li].to_u64()
+        let vc = ctx.out_layer_v_count[li].to_u64()
+        for k in 0u64..vc {
+            let vi = ctx.out_layer_verts[vs + k].to_u64()
+            let v = topo.vertices[vi]
+            h = fnv_u64_le(h, v.id)
+            h = fnv_i64_le(h, v.x)
+            h = fnv_i64_le(h, v.y)
+            h = fnv_u32_le(h, v.layer_index)
+            h = fnv_u32_le(h, v.degree)
+        }
+    }
+    let n_paths = topo.paths.len()
+    for pi in 0u64..n_paths {
+        let p = topo.paths[pi]
+        h = fnv_u64_le(h, ctx.out_path_area_lo[pi])
+        h = fnv_i64_le(h, ctx.out_path_area_hi[pi])
+        h = fnv_u64_le(h, p.id)
+        h = fnv_u64_le(h, ctx.out_path_v_offset[pi].to_u64())
+        h = fnv_u64_le(h, ctx.out_path_s_offset[pi].to_u64())
+        h = fnv_u32_le(h, p.layer_index)
+        h = fnv_u32_le(h, ctx.out_path_v_count[pi])
+        h = fnv_u32_le(h, ctx.out_path_s_count[pi])
+        h = fnv_u8(h, p.kind)
+        h = fnv_u8(h, ctx.out_path_winding[pi].to_u8())
+    }
+    for i in 0u64..ctx.out_total_vidx {
+        h = fnv_u32_le(h, ctx.out_vidx[i])
+    }
+    for i in 0u64..ctx.out_total_sidx {
+        h = fnv_u32_le(h, ctx.out_sidx[i])
+    }
+    h
+}
+
+pub fn run_m1(fixture: str, m: Mesh, step: i64, iters: u64, topology: bool, simp_rdp: bool, simp_vw: bool, simp_tol_um: f64) -> i32 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let sched = make_schedule(m, step)
+    if sched.layer_z.len() == 0u64 {
+        std.sys.Stdio.eprintln("No valid section planes.")
+        return 1i32
+    }
+    let tri_n = m.tri_ids.len()
+    let layer_n = sched.layer_z.len()
+    let r = M1Result.new(tri_n, layer_n, tri_n * 4u64)
+    let topo = TopoResult.new()
+
+    let spans_samples = Vec.with_capacity<f64>(iters)
+    let isect_samples = Vec.with_capacity<f64>(iters)
+    let snap_samples = Vec.with_capacity<f64>(iters)
+    let total_samples = Vec.with_capacity<f64>(iters)
+    let topo_samples = Vec.with_capacity<f64>(iters)
+    let srdp_samples = Vec.with_capacity<f64>(iters)
+    let svw_samples = Vec.with_capacity<f64>(iters)
+
+    // 1 warm-up iteration discarded
+    let rc0 = m1_build_spans(m, sched, mut r)
+    if rc0 != 0i32 { std.sys.Stdio.eprintln("m1_build_spans failed rc=${rc0}"); return 1i32 }
+    let rc1 = m1_build_intersections(m, sched, mut r)
+    if rc1 != 0i32 { std.sys.Stdio.eprintln("m1_build_intersections failed rc=${rc1}"); return 1i32 }
+    let rc2 = m1_build_snapped(sched, mut r)
+    if rc2 != 0i32 { std.sys.Stdio.eprintln("m1_build_snapped failed rc=${rc2}"); return 1i32 }
+    if topology {
+        let rct = m2_topology_reconstruct(sched, r, mut topo)
+        if rct != 0i32 { std.sys.Stdio.eprintln("m2_topology_reconstruct failed rc=${rct}"); return 1i32 }
+    }
+
+    let srdp_ctx = if simp_rdp { prepare_simp_ctx(topo, 0i32, simp_tol_um) } else { SimpCtx.new() }
+    let svw_ctx = if simp_vw { prepare_simp_ctx(topo, 1i32, simp_tol_um) } else { SimpCtx.new() }
+    if simp_rdp { let _ = m2_simplify_all(mut srdp_ctx) }
+    if simp_vw { let _ = m2_simplify_all(mut svw_ctx) }
+
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let e0 = m1_build_spans(m, sched, mut r)
+        let t1 = std.perf.now_ns()
+        if e0 != 0i32 { return 1i32 }
+        let e1 = m1_build_intersections(m, sched, mut r)
+        let t2 = std.perf.now_ns()
+        if e1 != 0i32 { return 1i32 }
+        let e2 = m1_build_snapped(sched, mut r)
+        let t3 = std.perf.now_ns()
+        if e2 != 0i32 { return 1i32 }
+        if topology {
+            let tt0 = std.perf.now_ns()
+            let et = m2_topology_reconstruct(sched, r, mut topo)
+            let tt1 = std.perf.now_ns()
+            if et != 0i32 { return 1i32 }
+            topo_samples.push((tt1 - tt0).to_f64() / 1000.0)
+        }
+        if simp_rdp {
+            let ts0 = std.perf.now_ns()
+            let es = m2_simplify_all(mut srdp_ctx)
+            let ts1 = std.perf.now_ns()
+            if es != 0i32 { std.sys.Stdio.eprintln("srdp failed rc=${es}"); return 1i32 }
+            srdp_samples.push((ts1 - ts0).to_f64() / 1000.0)
+        }
+        if simp_vw {
+            let tv0 = std.perf.now_ns()
+            let ev = m2_simplify_all(mut svw_ctx)
+            let tv1 = std.perf.now_ns()
+            if ev != 0i32 { std.sys.Stdio.eprintln("svw failed rc=${ev}"); return 1i32 }
+            svw_samples.push((tv1 - tv0).to_f64() / 1000.0)
+        }
+
+        spans_samples.push((t1 - t0).to_f64() / 1000.0)
+        isect_samples.push((t2 - t1).to_f64() / 1000.0)
+        snap_samples.push((t3 - t2).to_f64() / 1000.0)
+        total_samples.push((t3 - t0).to_f64() / 1000.0)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("fixture="); out.push_str(fixture)
+    out.push_str(" tris="); out.push_u64(tri_n)
+    out.push_str(" layers="); out.push_u64(layer_n)
+    out.push_str(" pairs="); out.push_u64(r.span_pair_count)
+    out.push_str(" segs="); out.push_u64(r.raw_seg_count)
+    out.push_str(" planar="); out.push_u64(r.planar_count)
+    out.push_str(" tangent="); out.push_u64(r.tangent_count)
+    out.push_str(" degen="); out.push_u64(r.degenerate_count)
+    out.push_str(" exact_preds="); out.push_u64(r.exact_pred_count)
+    out.push_str(" kept="); out.push_u64(r.snap_kept_count)
+    out.push_str(" collapsed="); out.push_u64(r.snap_collapsed_count)
+    out.push_str(" max_err_bits="); push_hex64(mut out, std.f64.to_bits(r.snap_max_err))
+    out.push_str(" spans_hash="); push_hex64(mut out, hash_spans(r))
+    out.push_str(" isect_hash="); push_hex64(mut out, hash_isect(r))
+    out.push_str(" snap_hash="); push_hex64(mut out, hash_snap(r))
+    out.push_str(" spans_us="); push_fixed3(mut out, median_f64(mut spans_samples))
+    out.push_str(" isect_us="); push_fixed3(mut out, median_f64(mut isect_samples))
+    out.push_str(" snap_us="); push_fixed3(mut out, median_f64(mut snap_samples))
+    out.push_str(" total_us="); push_fixed3(mut out, median_f64(mut total_samples))
+    if topology {
+        out.push_str(" topo_verts="); out.push_u64(topo.vertices.len())
+        out.push_str(" topo_paths="); out.push_u64(topo.paths.len())
+        out.push_str(" topo_pverts="); out.push_u64(topo.path_verts.len())
+        out.push_str(" topo_psegs="); out.push_u64(topo.path_segs.len())
+        out.push_str(" open_chains="); out.push_u64(topo.open_chain_count)
+        out.push_str(" degen_loops="); out.push_u64(topo.degen_loop_count)
+        out.push_str(" non_manifold="); out.push_u64(topo.non_manifold_count)
+        out.push_str(" topo_hash="); push_hex64(mut out, hash_topology(topo))
+        out.push_str(" topo_us="); push_fixed3(mut out, median_f64(mut topo_samples))
+        if simp_rdp {
+            out.push_str(" srdp_ok=true")
+            out.push_str(" srdp_verts="); out.push_u64(srdp_ctx.out_total_verts)
+            out.push_str(" srdp_paths="); out.push_u64(topo.paths.len())
+            out.push_str(" srdp_hash="); push_hex64(mut out, hash_simp_output(topo, srdp_ctx))
+            out.push_str(" srdp_us="); push_fixed3(mut out, median_f64(mut srdp_samples))
+        }
+        if simp_vw {
+            out.push_str(" svw_ok=true")
+            out.push_str(" svw_verts="); out.push_u64(svw_ctx.out_total_verts)
+            out.push_str(" svw_paths="); out.push_u64(topo.paths.len())
+            out.push_str(" svw_hash="); push_hex64(mut out, hash_simp_output(topo, svw_ctx))
+            out.push_str(" svw_us="); push_fixed3(mut out, median_f64(mut svw_samples))
+        }
+    }
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn run_fused(fixture: str, m: Mesh, step: i64, iters: u64, threads: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sched = make_schedule(m, step)
+    if sched.layer_z.len() == 0u64 {
+        std.sys.Stdio.eprintln("No valid section planes.")
+        return 1i32
+    }
+    let ws = FusedM1Workspace.new()
+    let tws = FusedTopoWorkspace.new()
+    let pws = FusedParWorkspace.new()
+    let fr = FusedResult.new()
+    let topo = TopoResult.new()
+    let m1_samples = Vec.with_capacity<f64>(iters)
+    let p1_samples = Vec.with_capacity<f64>(iters)
+    let p2_samples = Vec.with_capacity<f64>(iters)
+    let p3_samples = Vec.with_capacity<f64>(iters)
+    let topo_samples = Vec.with_capacity<f64>(iters)
+    let comb_samples = Vec.with_capacity<f64>(iters)
+
+    if threads > 1u64 {
+        let rcw = fused_build_and_topo_par(m, sched, threads, mut pws, mut ws, mut tws, mut fr, mut topo)
+        if rcw != 0i32 { std.sys.Stdio.eprintln("fused_build_and_topo_par failed rc=${rcw}"); return 1i32 }
+        for _ in 0u64..iters {
+            let t0 = std.perf.now_ns()
+            let rcp = fused_build_and_topo_par(m, sched, threads, mut pws, mut ws, mut tws, mut fr, mut topo)
+            let t1 = std.perf.now_ns()
+            if rcp != 0i32 { return 1i32 }
+            p1_samples.push(pws.last_p1_us)
+            p2_samples.push(pws.last_p2_us)
+            p3_samples.push(pws.last_p3_us)
+            m1_samples.push(pws.last_m1_us)
+            topo_samples.push(pws.last_merge_us)
+            comb_samples.push((t1 - t0).to_f64() / 1000.0)
+        }
+    } else {
+        // Warm-up discarded
+        let rcm = fused_m1_build(m, sched, mut ws, mut fr)
+        if rcm != 0i32 { std.sys.Stdio.eprintln("fused_m1_build failed rc=${rcm}"); return 1i32 }
+        let rct = fused_topology_reconstruct(sched, fr, mut tws, mut topo)
+        if rct != 0i32 { std.sys.Stdio.eprintln("fused_topology_reconstruct failed rc=${rct}"); return 1i32 }
+
+        for _ in 0u64..iters {
+            let t0 = std.perf.now_ns()
+            let em = fused_m1_build(m, sched, mut ws, mut fr)
+            let t1 = std.perf.now_ns()
+            if em != 0i32 { return 1i32 }
+            let et = fused_topology_reconstruct(sched, fr, mut tws, mut topo)
+            let t2 = std.perf.now_ns()
+            if et != 0i32 { return 1i32 }
+            m1_samples.push((t1 - t0).to_f64() / 1000.0)
+            p1_samples.push(fr.p1_us)
+            p2_samples.push(fr.p2_us)
+            p3_samples.push(fr.p3_us)
+            topo_samples.push((t2 - t1).to_f64() / 1000.0)
+            comb_samples.push((t2 - t0).to_f64() / 1000.0)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("fused fixture="); out.push_str(fixture)
+    out.push_str(" tris="); out.push_u64(m.tri_ids.len())
+    out.push_str(" layers="); out.push_u64(sched.layer_z.len())
+    out.push_str(" pairs="); out.push_u64(fr.pair_count)
+    out.push_str(" segs="); out.push_u64(fr.seg_count)
+    out.push_str(" kept="); out.push_u64(fr.kept_count)
+    out.push_str(" collapsed="); out.push_u64(fr.collapsed_count)
+    out.push_str(" max_err_bits="); push_hex64(mut out, std.f64.to_bits(fr.max_err))
+    out.push_str(" snap_hash="); push_hex64(mut out, hash_fused_snap(fr))
+    out.push_str(" topo_verts="); out.push_u64(topo.vertices.len())
+    out.push_str(" topo_paths="); out.push_u64(topo.paths.len())
+    out.push_str(" topo_hash="); push_hex64(mut out, hash_topology(topo))
+    out.push_str(" p1_us="); push_fixed3(mut out, median_f64(mut p1_samples))
+    out.push_str(" p2_us="); push_fixed3(mut out, median_f64(mut p2_samples))
+    out.push_str(" p3_us="); push_fixed3(mut out, median_f64(mut p3_samples))
+    out.push_str(" m1_us="); push_fixed3(mut out, median_f64(mut m1_samples))
+    out.push_str(" topo_us="); push_fixed3(mut out, median_f64(mut topo_samples))
+    out.push_str(" comb_us="); push_fixed3(mut out, median_f64(mut comb_samples))
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn run_e2e(fixture: str, m: Mesh, step: i64, iters: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let sched = make_schedule(m, step)
+    if sched.layer_z.len() == 0u64 {
+        std.sys.Stdio.eprintln("No valid section planes.")
+        return 1i32
+    }
+    let ws = E2eWorkspace.new()
+    let topo = TopoResult.new()
+    let p1_samples = Vec.with_capacity<f64>(iters)
+    let p2_samples = Vec.with_capacity<f64>(iters)
+    let topo_samples = Vec.with_capacity<f64>(iters)
+    let comb_samples = Vec.with_capacity<f64>(iters)
+
+    let rcw = e2e_slice_to_topo(m, sched, mut ws, mut topo)
+    if rcw != 0i32 { std.sys.Stdio.eprintln("e2e_slice_to_topo failed rc=${rcw}"); return 1i32 }
+
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let rc = e2e_slice_to_topo(m, sched, mut ws, mut topo)
+        let t1 = std.perf.now_ns()
+        if rc != 0i32 { return 1i32 }
+        p1_samples.push(ws.p1_us)
+        p2_samples.push(ws.p2_us)
+        topo_samples.push(ws.topo_us)
+        comb_samples.push((t1 - t0).to_f64() / 1000.0)
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("e2e fixture="); out.push_str(fixture)
+    out.push_str(" tris="); out.push_u64(m.tri_ids.len())
+    out.push_str(" layers="); out.push_u64(sched.layer_z.len())
+    out.push_str(" pairs="); out.push_u64(ws.pair_count)
+    out.push_str(" segs="); out.push_u64(ws.raw_seg_count)
+    out.push_str(" kept="); out.push_u64(ws.kept_count)
+    out.push_str(" collapsed="); out.push_u64(ws.collapsed_count)
+    out.push_str(" exact_fb="); out.push_u64(ws.exact_fallback_count)
+    out.push_str(" topo_verts="); out.push_u64(topo.vertices.len())
+    out.push_str(" topo_paths="); out.push_u64(topo.paths.len())
+    out.push_str(" open_chains="); out.push_u64(topo.open_chain_count)
+    out.push_str(" degen_loops="); out.push_u64(topo.degen_loop_count)
+    out.push_str(" non_manifold="); out.push_u64(topo.non_manifold_count)
+    out.push_str(" geom_hash="); push_hex64(mut out, hash_topo_geom(topo))
+    out.push_str(" p1_us="); push_fixed3(mut out, median_f64(mut p1_samples))
+    out.push_str(" p2_us="); push_fixed3(mut out, median_f64(mut p2_samples))
+    out.push_str(" topo_us="); push_fixed3(mut out, median_f64(mut topo_samples))
+    out.push_str(" comb_us="); push_fixed3(mut out, median_f64(mut comb_samples))
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn run_e32(fixture: str, m: Mesh, step: i64, iters: u64, threads: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !(std.f64.abs(m.min_x) <= 2_000_000.0 && std.f64.abs(m.max_x) <= 2_000_000.0 &&
+         std.f64.abs(m.min_y) <= 2_000_000.0 && std.f64.abs(m.max_y) <= 2_000_000.0) {
+        return run_e2e(fixture, m, step, iters)?
+    }
+    let sched = make_schedule(m, step)
+    if sched.layer_z.len() == 0u64 {
+        std.sys.Stdio.eprintln("No valid section planes.")
+        return 1i32
+    }
+    let ws = E32Workspace.new()
+    let topo = TopoResult.new()
+    let p1_samples = Vec.with_capacity<f64>(iters)
+    let p2_samples = Vec.with_capacity<f64>(iters)
+    let topo_samples = Vec.with_capacity<f64>(iters)
+    let comb_samples = Vec.with_capacity<f64>(iters)
+
+    let pair_c: u64 = 0u64; let raw_c: u64 = 0u64; let kept_c: u64 = 0u64; let col_c: u64 = 0u64
+    if threads > 1u64 {
+        let w = e32_slice_to_topo_par(m, sched, threads, mut ws, mut topo)
+        if w.0 != 0i32 { std.sys.Stdio.eprintln("e32_slice_to_topo_par failed rc=${w.0}"); return 1i32 }
+        for _ in 0u64..iters {
+            let t0 = std.perf.now_ns()
+            let r = e32_slice_to_topo_par(m, sched, threads, mut ws, mut topo)
+            let t1 = std.perf.now_ns()
+            if r.0 != 0i32 { return 1i32 }
+            p1_samples.push(r.1); p2_samples.push(r.2); topo_samples.push(r.3)
+            comb_samples.push((t1 - t0).to_f64() / 1000.0)
+            pair_c = r.4; raw_c = r.5; kept_c = r.6; col_c = r.7
+        }
+    } else {
+        let w = e32_slice_to_topo(m, sched, mut ws, mut topo)
+        if w.0 != 0i32 { std.sys.Stdio.eprintln("e32_slice_to_topo failed rc=${w.0}"); return 1i32 }
+        for _ in 0u64..iters {
+            let t0 = std.perf.now_ns()
+            let r = e32_slice_to_topo(m, sched, mut ws, mut topo)
+            let t1 = std.perf.now_ns()
+            if r.0 != 0i32 { return 1i32 }
+            p1_samples.push(r.1); p2_samples.push(r.2); topo_samples.push(r.3)
+            comb_samples.push((t1 - t0).to_f64() / 1000.0)
+            pair_c = r.4; raw_c = r.5; kept_c = r.6; col_c = r.7
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("e32 fixture="); out.push_str(fixture)
+    out.push_str(" tris="); out.push_u64(m.tri_ids.len())
+    out.push_str(" layers="); out.push_u64(sched.layer_z.len())
+    out.push_str(" pairs="); out.push_u64(pair_c)
+    out.push_str(" segs="); out.push_u64(raw_c)
+    out.push_str(" kept="); out.push_u64(kept_c)
+    out.push_str(" collapsed="); out.push_u64(col_c)
+    out.push_str(" topo_verts="); out.push_u64(topo.vertices.len())
+    out.push_str(" topo_paths="); out.push_u64(topo.paths.len())
+    out.push_str(" open_chains="); out.push_u64(topo.open_chain_count)
+    out.push_str(" degen_loops="); out.push_u64(topo.degen_loop_count)
+    out.push_str(" non_manifold="); out.push_u64(topo.non_manifold_count)
+    out.push_str(" geom_hash="); push_hex64(mut out, hash_topo_geom(topo))
+    out.push_str(" p1_us="); push_fixed3(mut out, median_f64(mut p1_samples))
+    out.push_str(" p2_us="); push_fixed3(mut out, median_f64(mut p2_samples))
+    out.push_str(" topo_us="); push_fixed3(mut out, median_f64(mut topo_samples))
+    out.push_str(" comb_us="); push_fixed3(mut out, median_f64(mut comb_samples))
+    if threads > 1u64 {
+        out.push_str(" tpar_us="); push_fixed3(mut out, ws.last_tpar_us)
+        out.push_str(" merge_us="); push_fixed3(mut out, ws.last_merge_us)
+    }
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn run_adaptive(fixture: str, m: Mesh, iters: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let a = AdapResult.new()
+    let samples = Vec.with_capacity<f64>(iters)
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let rc = m2_adaptive_schedule(m, 200i64, 80i64, 320i64, 3i32, mut a)
+        let t1 = std.perf.now_ns()
+        if rc != 0i32 { std.sys.Stdio.eprintln("adaptive failed rc=${rc}"); return 1i32 }
+        samples.push((t1 - t0).to_f64() / 1000.0)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("adaptive fixture="); out.push_str(fixture)
+    out.push_str(" tris="); out.push_u64(m.tri_ids.len())
+    out.push_str(" layers="); out.push_u64(a.layer_z.len())
+    out.push_str(" min_z="); out.push_i64(a.min_z)
+    out.push_str(" max_z="); out.push_i64(a.max_z)
+    out.push_str(" adap_hash="); push_hex64(mut out, hash_adaptive(a))
+    out.push_str(" adap_us="); push_fixed3(mut out, median_f64(mut samples))
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn run_curve(iters: u64) -> i32 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let n_b: u64 = 1000u64
+    let bz = Vec.with_capacity<i64>(n_b)
+    let bs = Vec.with_capacity<f64>(n_b)
+    for i in 0u64..n_b {
+        bz.push((i * 200u64).to_i64())
+        bs.push(0.05 + 0.95 * std.f64.abs(std.f64.cos(i.to_f64() * 0.021)))
+    }
+    let c = CurveResult.new()
+    let samples = Vec.with_capacity<f64>(iters)
+    for _ in 0u64..iters {
+        let t0 = std.perf.now_ns()
+        let rc = m2_curve_from_slopes_and_schedule(bz, bs, 80i64, 320i64, 200i64, 200_000i64, 0.37, 5000u32, mut c)
+        let t1 = std.perf.now_ns()
+        if rc != 0i32 { std.sys.Stdio.eprintln("curve failed rc=${rc}"); return 1i32 }
+        samples.push((t1 - t0).to_f64() / 1000.0)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("curve pts="); out.push_u64(n_b)
+    out.push_str(" layers="); out.push_u64(c.layer_z.len())
+    out.push_str(" curve_hash="); push_hex64(mut out, hash_curve(c))
+    out.push_str(" curve_us="); push_fixed3(mut out, median_f64(mut samples))
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+    0i32
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let stl_path = ""
+        let synthetic = false
+        let topology = false
+        let adaptive = false
+        let curve = false
+        let fused = false
+        let e2e = false
+        let e32 = false
+        let gcode = false
+        let direct = false
+        let simp_e2e = false
+        let m3_bench = false
+        let m3_real = false
+        let no_hash = false
+        let tp_par = false
+        let simp_rdp = false
+        let simp_vw = false
+        let simp_tol_um: f64 = 25.0
+        let simp_algo: i32 = 0i32
+        let step: i64 = 200i64
+        let iters: u64 = 5u64
+        let threads: u64 = 1u64
+        let i: u64 = 0u64
+        while i < args.len() {
+            let flag: view str = args[i]
+            if flag == "--synthetic" {
+                synthetic = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--fused" {
+                fused = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--e2e" {
+                e2e = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--e32" {
+                e32 = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--gcode" {
+                gcode = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--direct" {
+                direct = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--simplify" {
+                simp_e2e = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--m3-bench" {
+                m3_bench = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--m3-real" {
+                m3_real = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--no-hash" {
+                no_hash = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--tp-par" {
+                tp_par = true
+                direct = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--topology" {
+                topology = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--simplify-rdp" {
+                topology = true
+                simp_rdp = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--simplify-vw" {
+                topology = true
+                simp_vw = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--adaptive" {
+                adaptive = true
+                i = i + 1u64
+                continue
+            }
+            if flag == "--curve" {
+                curve = true
+                i = i + 1u64
+                continue
+            }
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("Missing value for flag")
+                return
+            }
+            let val: view str = args[i + 1u64]
+            if flag == "--stl" {
+                stl_path = val.to_owned()
+                i = i + 2u64
+                continue
+            }
+            if flag == "--simp-algo" {
+                let va = try { std.num.parse_i64(val)? } catch { _ => 0i64 }
+                simp_algo = if va == 1i64 { 1i32 } else { 0i32 }
+                i = i + 2u64
+                continue
+            }
+            if flag == "--simp-tol-um" {
+                simp_tol_um = try { std.num.parse_f64(val)? } catch { _ => 0.0 }
+                i = i + 2u64
+                continue
+            }
+            if flag == "--layer-um" {
+                step = try { std.num.parse_i64(val)? } catch { _ => 0i64 }
+                i = i + 2u64
+                continue
+            }
+            if flag == "--iters" {
+                iters = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                i = i + 2u64
+                continue
+            }
+            if flag == "--threads" {
+                threads = try { std.num.parse_u64(val)? } catch { _ => 1u64 }
+                i = i + 2u64
+                continue
+            }
+            std.sys.Stdio.eprintln("Unknown flag: ${flag}")
+            return
+        }
+        if m3_bench {
+            let _rcm = try { run_m3_bench(iters)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        if step <= 0i64 || iters == 0u64 || (synthetic == (stl_path.len() > 0u64)) {
+            std.sys.Stdio.eprintln("Usage: blood_slice (--stl PATH | --synthetic) [--layer-um 200] [--iters 5] [--topology] [--curve]")
+            return
+        }
+        let mesh = if synthetic {
+            stl_path = "synthetic"
+            synthetic_mesh(step)
+        } else {
+            let loaded = try { load_stl(stl_path)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Failed to read STL"); return },
+                BadInput { msg } => { std.sys.Stdio.eprintln(msg); return },
+            }
+            loaded
+        }
+        if m3_real {
+            let _rcmr = try { run_m3_real(stl_path, mesh, step, iters, threads)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        if gcode || direct || simp_e2e {
+            let _rcg = try { run_gcode_pipeline(stl_path, mesh, step, iters, threads, direct, simp_e2e, simp_tol_um, simp_algo, no_hash, tp_par)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        if e32 {
+            let _rce32 = try { run_e32(stl_path, mesh, step, iters, threads)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        if e2e {
+            let _rce = try { run_e2e(stl_path, mesh, step, iters)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        if fused {
+            let _rcf = try { run_fused(stl_path, mesh, step, iters, threads)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+            return
+        }
+        let _rc = try { run_m1(stl_path, mesh, step, iters, topology, simp_rdp, simp_vw, simp_tol_um)? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+        }
+        if adaptive {
+            let _rca = try { run_adaptive(stl_path, mesh, iters)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+        }
+        if curve {
+            let _rc2 = try { run_curve(iters)? } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("I/O error"); return },
+            }
+        }
+    }
+}
+
+test "m1 synthetic parity" {
+    let m = synthetic_mesh(200i64)
+    let s = make_schedule(m, 200i64)
+    let r = M1Result.new(m.tri_ids.len(), s.layer_z.len(), 64u64)
+    assert m1_build_spans(m, s, mut r) == 0i32
+    assert m1_build_intersections(m, s, mut r) == 0i32
+    assert m1_build_snapped(s, mut r) == 0i32
+    assert hash_spans(r) == 0x80c456905a566d29u64
+    assert hash_isect(r) == 0xd1047ad348f364d0u64
+    assert hash_snap(r) == 0xf44c30d2f7612822u64
+    assert std.f64.to_bits(r.snap_max_err) == 0x3fd5555555555000u64
+}

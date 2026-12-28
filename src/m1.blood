@@ -1,0 +1,1381 @@
+namespace blood_slice
+
+const F64_UNIT_ROUNDOFF: f64 = 0.00000000000000011102230246251565
+const F64_MIN_NORMAL: u64 = 0x0010_0000_0000_0000u64
+const F64_U_BITS: u64 = 0x3ca0_0000_0000_0000u64
+
+@derive(Copy)
+struct Term128 {
+    lo: u64,
+    hi: i64,
+    exp: i32,
+}
+
+@derive(Copy)
+struct PlaneSideRes {
+    side: i8,
+    path: u8,
+}
+
+@derive(Copy)
+struct TriPlaneRes {
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    edge_a: u8,
+    edge_b: u8,
+    exact_preds: u8,
+    kind: u8,
+}
+
+@derive(Copy)
+pub struct SpanRange {
+    pub first_layer: u32,
+    pub layer_count: u32,
+    pub kind: u8,
+}
+
+@derive(Copy)
+pub struct LayerDesc {
+    pub offset: u64,
+    pub count: u32,
+}
+
+@derive(Copy)
+pub struct IsectLayer {
+    pub seg_offset: u64,
+    pub planar_offset: u64,
+    pub seg_count: u32,
+    pub planar_count: u32,
+}
+
+@derive(Copy)
+pub struct PlanarCand {
+    pub layer_index: u32,
+    pub triangle_index: u32,
+    pub triangle_id: u64,
+    pub kind: u8,
+    pub source_edge: u8,
+}
+
+@derive(Copy)
+pub struct SortKey {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+    pub triangle_id: u64,
+    pub segment_id: u64,
+    pub edge_a: u8,
+    pub edge_b: u8,
+    pub reversed: u8,
+    pub index: u32,
+}
+
+pub struct M1Result {
+    pub tri_ranges: Vec<SpanRange>,
+    pub span_layers: Vec<LayerDesc>,
+    pub span_tri_idx: Vec<u32>,
+    pub span_tri_ids: Vec<u64>,
+    pub span_pair_count: u64,
+
+    pub isect_layers: Vec<IsectLayer>,
+    pub raw_layer_idx: Vec<u32>,
+    pub raw_tri_idx: Vec<u32>,
+    pub raw_seg_ids: Vec<u64>,
+    pub raw_tri_ids: Vec<u64>,
+    pub raw_edge_a: Vec<u8>,
+    pub raw_edge_b: Vec<u8>,
+    pub raw_x0: Vec<f64>,
+    pub raw_y0: Vec<f64>,
+    pub raw_x1: Vec<f64>,
+    pub raw_y1: Vec<f64>,
+    pub planar_cands: Vec<PlanarCand>,
+    pub raw_seg_count: u64,
+    pub planar_count: u64,
+    pub tangent_count: u64,
+    pub degenerate_count: u64,
+    pub exact_pred_count: u64,
+
+    pub snap_layers: Vec<LayerDesc>,
+    pub snap_layer_idx: Vec<u32>,
+    pub snap_tri_idx: Vec<u32>,
+    pub snap_seg_ids: Vec<u64>,
+    pub snap_tri_ids: Vec<u64>,
+    pub snap_edge_a: Vec<u8>,
+    pub snap_edge_b: Vec<u8>,
+    pub snap_x0: Vec<i64>,
+    pub snap_y0: Vec<i64>,
+    pub snap_x1: Vec<i64>,
+    pub snap_y1: Vec<i64>,
+    pub snap_err_x0: Vec<f64>,
+    pub snap_err_y0: Vec<f64>,
+    pub snap_err_x1: Vec<f64>,
+    pub snap_err_y1: Vec<f64>,
+    pub sort_keys: Vec<SortKey>,
+    pub snap_kept_count: u64,
+    pub snap_collapsed_count: u64,
+    pub snap_max_err: f64,
+
+    pub scratch_counts: Vec<u64>,
+    pub scratch_cursor: Vec<u64>,
+}
+
+pub fn M1Result.new(tri_n: u64, layer_n: u64, pair_cap: u64) -> M1Result {
+    M1Result {
+        tri_ranges: Vec.with_capacity<SpanRange>(tri_n),
+        span_layers: Vec.with_capacity<LayerDesc>(layer_n),
+        span_tri_idx: Vec.with_capacity<u32>(pair_cap),
+        span_tri_ids: Vec.with_capacity<u64>(pair_cap),
+        span_pair_count: 0u64,
+
+        isect_layers: Vec.with_capacity<IsectLayer>(layer_n),
+        raw_layer_idx: Vec.with_capacity<u32>(pair_cap),
+        raw_tri_idx: Vec.with_capacity<u32>(pair_cap),
+        raw_seg_ids: Vec.with_capacity<u64>(pair_cap),
+        raw_tri_ids: Vec.with_capacity<u64>(pair_cap),
+        raw_edge_a: Vec.with_capacity<u8>(pair_cap),
+        raw_edge_b: Vec.with_capacity<u8>(pair_cap),
+        raw_x0: Vec.with_capacity<f64>(pair_cap),
+        raw_y0: Vec.with_capacity<f64>(pair_cap),
+        raw_x1: Vec.with_capacity<f64>(pair_cap),
+        raw_y1: Vec.with_capacity<f64>(pair_cap),
+        planar_cands: Vec.new<PlanarCand>(),
+        raw_seg_count: 0u64,
+        planar_count: 0u64,
+        tangent_count: 0u64,
+        degenerate_count: 0u64,
+        exact_pred_count: 0u64,
+
+        snap_layers: Vec.with_capacity<LayerDesc>(layer_n),
+        snap_layer_idx: Vec.with_capacity<u32>(pair_cap),
+        snap_tri_idx: Vec.with_capacity<u32>(pair_cap),
+        snap_seg_ids: Vec.with_capacity<u64>(pair_cap),
+        snap_tri_ids: Vec.with_capacity<u64>(pair_cap),
+        snap_edge_a: Vec.with_capacity<u8>(pair_cap),
+        snap_edge_b: Vec.with_capacity<u8>(pair_cap),
+        snap_x0: Vec.with_capacity<i64>(pair_cap),
+        snap_y0: Vec.with_capacity<i64>(pair_cap),
+        snap_x1: Vec.with_capacity<i64>(pair_cap),
+        snap_y1: Vec.with_capacity<i64>(pair_cap),
+        snap_err_x0: Vec.with_capacity<f64>(pair_cap),
+        snap_err_y0: Vec.with_capacity<f64>(pair_cap),
+        snap_err_x1: Vec.with_capacity<f64>(pair_cap),
+        snap_err_y1: Vec.with_capacity<f64>(pair_cap),
+        sort_keys: Vec.with_capacity<SortKey>(pair_cap),
+        snap_kept_count: 0u64,
+        snap_collapsed_count: 0u64,
+        snap_max_err: 0.0,
+
+        scratch_counts: Vec.with_capacity<u64>(layer_n + 1u64),
+        scratch_cursor: Vec.with_capacity<u64>(layer_n + 1u64),
+    }
+}
+
+pub fn M1Result.clear(mut r: M1Result) {
+    r.tri_ranges.clear()
+    r.span_layers.clear()
+    r.span_tri_idx.clear()
+    r.span_tri_ids.clear()
+    r.span_pair_count = 0u64
+
+    r.isect_layers.clear()
+    r.raw_layer_idx.clear()
+    r.raw_tri_idx.clear()
+    r.raw_seg_ids.clear()
+    r.raw_tri_ids.clear()
+    r.raw_edge_a.clear()
+    r.raw_edge_b.clear()
+    r.raw_x0.clear()
+    r.raw_y0.clear()
+    r.raw_x1.clear()
+    r.raw_y1.clear()
+    r.planar_cands.clear()
+    r.raw_seg_count = 0u64
+    r.planar_count = 0u64
+    r.tangent_count = 0u64
+    r.degenerate_count = 0u64
+    r.exact_pred_count = 0u64
+
+    r.snap_layers.clear()
+    r.snap_layer_idx.clear()
+    r.snap_tri_idx.clear()
+    r.snap_seg_ids.clear()
+    r.snap_tri_ids.clear()
+    r.snap_edge_a.clear()
+    r.snap_edge_b.clear()
+    r.snap_x0.clear()
+    r.snap_y0.clear()
+    r.snap_x1.clear()
+    r.snap_y1.clear()
+    r.snap_err_x0.clear()
+    r.snap_err_y0.clear()
+    r.snap_err_x1.clear()
+    r.snap_err_y1.clear()
+    r.sort_keys.clear()
+    r.snap_kept_count = 0u64
+    r.snap_collapsed_count = 0u64
+    r.snap_max_err = 0.0
+
+    r.scratch_counts.clear()
+    r.scratch_cursor.clear()
+}
+
+// === Exact Geometry Predicates ===
+
+@overflow(wrap)
+fn plane_side_mag_order(z_mag: f64, plane_mag_um: u64) -> i8 {
+    let bits: u64 = std.f64.to_bits(z_mag)
+    let exp_bits: u64 = (bits >> 52u64) & 0x7ffu64
+    let frac: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    let sig: u64 = if exp_bits == 0u64 { frac } else { frac | (1u64 << 52u64) }
+    let exp: i32 = if exp_bits == 0u64 {
+        -1074i32
+    } else {
+        exp_bits.to_i32() - 1023i32 - 52i32
+    }
+    let left: I128 = i128_mul_u64(sig, 1000u64)
+    let right: I128 = I128 { lo: plane_mag_um, hi: 0i64 }
+    if exp >= 0i32 {
+        left = i128_shl(left, exp.to_u32())
+    } else {
+        let shift: i32 = -exp
+        if shift > 63i32 { return -1i8 }
+        right = i128_shl(right, shift.to_u32())
+    }
+    i128_cmp(left, right)
+}
+
+@overflow(wrap)
+pub fn plane_side_exact(z: f64, plane_um: i64) -> i8 {
+    if z == 0.0 {
+        if plane_um < 0i64 { return 1i8 }
+        if plane_um > 0i64 { return -1i8 }
+        return 0i8
+    }
+    if plane_um == 0i64 {
+        return if z < 0.0 { -1i8 } else { 1i8 }
+    }
+    if z < 0.0 && plane_um > 0i64 { return -1i8 }
+    if z > 0.0 && plane_um < 0i64 { return 1i8 }
+    let z_mag = if z < 0.0 { -z } else { z }
+    let p_mag_u = if plane_um < 0i64 { 0u64 - plane_um.to_u64() } else { plane_um.to_u64() }
+    let ord = plane_side_mag_order(z_mag, p_mag_u)
+    if z < 0.0 { -ord } else { ord }
+}
+
+fn plane_side_classify(z: f64, plane_um: i64) -> PlaneSideRes {
+    if std.f64.is_nan(z) || std.f64.is_infinite(z) {
+        return PlaneSideRes { side: 0i8, path: 2u8 }
+    }
+    if std.f64.abs(z) > MAX_MM_F64 || plane_um < -MAX_PLANAR_UM || plane_um > MAX_PLANAR_UM {
+        return PlaneSideRes { side: 0i8, path: 3u8 }
+    }
+    let scaled_z = z * 1000.0
+    let plane_val = plane_um.to_f64()
+    let diff = scaled_z - plane_val
+    let u = std.f64.from_bits(F64_U_BITS)
+    let err_bound = (4.0 * u) * (std.f64.abs(scaled_z) + std.f64.abs(plane_val))
+    if std.f64.abs(diff) > err_bound {
+        let s: i8 = if diff < 0.0 { -1i8 } else { 1i8 }
+        return PlaneSideRes { side: s, path: 0u8 }
+    }
+    PlaneSideRes { side: plane_side_exact(z, plane_um), path: 1u8 }
+}
+
+@overflow(wrap)
+fn frexp_parts(x: f64) -> (i64, i32) {
+    if x == 0.0 { return (0i64, 0i32) }
+    let bits = std.f64.to_bits(x)
+    let sign = bits >> 63u64
+    let exp_bits = ((bits >> 52u64) & 0x7ffu64).to_i32()
+    let sig = bits & 0x000f_ffff_ffff_ffffu64
+    let exp: i32 = if exp_bits == 0i32 {
+        let shift: i32 = 0i32
+        while (sig & (1u64 << 52u64)) == 0u64 {
+            sig = sig << 1u64
+            shift = shift + 1i32
+        }
+        -1021i32 - shift
+    } else {
+        sig = sig | (1u64 << 52u64)
+        exp_bits - 1022i32
+    }
+    let mant: i64 = if sign != 0u64 { 0i64 - sig.to_i64() } else { sig.to_i64() }
+    (mant, exp)
+}
+
+@overflow(wrap)
+fn proj_zero_area(x0: f64, x1: f64, x2: f64, y0: f64, y1: f64, y2: f64) -> bool {
+    if (x0 == x1 && x1 == x2) || (y0 == y1 && y1 == y2) {
+        return true
+    }
+    let left = (x1 - x0) * (y2 - y0)
+    let right = (x2 - x0) * (y1 - y0)
+    let f64_min = std.f64.from_bits(F64_MIN_NORMAL)
+    let u = std.f64.from_bits(F64_U_BITS)
+    let bound = std.f64.max(f64_min, (8.0 * u) * (std.f64.abs(left) + std.f64.abs(right)))
+    if std.f64.abs(left - right) > bound {
+        return false
+    }
+    let fx0 = frexp_parts(x0)
+    let fx1 = frexp_parts(x1)
+    let fx2 = frexp_parts(x2)
+    let fy0 = frexp_parts(y0)
+    let fy1 = frexp_parts(y1)
+    let fy2 = frexp_parts(y2)
+    let xs: [i64; 3] = [fx0.0, fx1.0, fx2.0]
+    let xe: [i32; 3] = [fx0.1, fx1.1, fx2.1]
+    let ys: [i64; 3] = [fy0.0, fy1.0, fy2.0]
+    let ye: [i32; 3] = [fy0.1, fy1.1, fy2.1]
+
+    let zterm = Term128 { lo: 0u64, hi: 0i64, exp: 0i32 }
+    let terms: [Term128; 6] = [zterm, zterm, zterm, zterm, zterm, zterm]
+    for i in 0u64..3u64 {
+        let nxt = if i + 1u64 == 3u64 { 0u64 } else { i + 1u64 }
+        let prv = if i + 2u64 >= 3u64 { i + 2u64 - 3u64 } else { i + 2u64 }
+        let p_pos = i128_mul_i64(xs[i], ys[nxt])
+        let p_neg = i128_neg(i128_mul_i64(xs[i], ys[prv]))
+        terms[2u64 * i] = Term128 { lo: p_pos.lo, hi: p_pos.hi, exp: xe[i] + ye[nxt] }
+        terms[2u64 * i + 1u64] = Term128 { lo: p_neg.lo, hi: p_neg.hi, exp: xe[i] + ye[prv] }
+    }
+    for ii in 1u64..6u64 {
+        let key = terms[ii]
+        let jj = ii
+        while jj > 0u64 && terms[jj - 1u64].exp > key.exp {
+            terms[jj] = terms[jj - 1u64]
+            jj = jj - 1u64
+        }
+        terms[jj] = key
+    }
+    let sum = i128_zero()
+    let exp: i32 = 0i32
+    for k in 0u64..6u64 {
+        let t = terms[k]
+        if t.lo == 0u64 && t.hi == 0i64 { continue }
+        if sum.lo != 0u64 || sum.hi != 0i64 {
+            let sh = t.exp - exp
+            if sh >= 128i32 { return false }
+            let ush = sh.to_u32()
+            let shifted = i128_shr_s(sum, ush)
+            let back = i128_shl(shifted, ush)
+            if back.lo != sum.lo || back.hi != sum.hi { return false }
+            sum = shifted
+        }
+        sum = i128_add(sum, I128 { lo: t.lo, hi: t.hi })
+        exp = t.exp
+    }
+    sum.lo == 0u64 && sum.hi == 0i64
+}
+
+fn tri_zero_area(x0: f64, x1: f64, x2: f64, y0: f64, y1: f64, y2: f64, z0: f64, z1: f64, z2: f64) -> bool {
+    if !proj_zero_area(x0, x1, x2, y0, y1, y2) { return false }
+    if !proj_zero_area(y0, y1, y2, z0, z1, z2) { return false }
+    proj_zero_area(z0, z1, z2, x0, x1, x2)
+}
+
+fn tri_edge_from_verts(a: u64, b: u64) -> u8 {
+    let mn = if b < a { b } else { a }
+    let mx = if b < a { a } else { b }
+    if mn == 0u64 && mx == 1u64 { return 1u8 }
+    if mn == 1u64 && mx == 2u64 { return 2u8 }
+    if mn == 0u64 && mx == 2u64 { return 3u8 }
+    0u8
+}
+
+fn tri_plane_intersect(
+    x0: f64, x1: f64, x2: f64,
+    y0: f64, y1: f64, y2: f64,
+    z0: f64, z1: f64, z2: f64,
+    plane_z: i64,
+) -> TriPlaneRes {
+    let plane_um = plane_z.to_f64()
+    let u = std.f64.from_bits(F64_U_BITS)
+    let margin = (6.0 * 2.0 * 1_000_000_000_000.0) * u
+    let xs: [f64; 3] = [x0, x1, x2]
+    let ys: [f64; 3] = [y0, y1, y2]
+    let zs: [f64; 3] = [z0, z1, z2]
+    let sides: [i8; 3] = [0i8, 0i8, 0i8]
+    let dists: [f64; 3] = [0.0, 0.0, 0.0]
+    let on_cnt: u8 = 0u8
+    let above_cnt: u8 = 0u8
+    let below_cnt: u8 = 0u8
+    let exact_cnt: u8 = 0u8
+
+    for vi in 0u64..3u64 {
+        let d = std.f64.fma(zs[vi], 1000.0, -plane_um)
+        dists[vi] = d
+        if d > margin {
+            sides[vi] = 1i8
+            above_cnt = above_cnt + 1u8
+            continue
+        }
+        if d < -margin {
+            sides[vi] = -1i8
+            below_cnt = below_cnt + 1u8
+            continue
+        }
+        let ps = plane_side_classify(zs[vi], plane_z)
+        if ps.path >= 2u8 {
+            return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: 0u8, kind: 255u8 }
+        }
+        sides[vi] = ps.side
+        if ps.path == 1u8 { exact_cnt = exact_cnt + 1u8 }
+        if ps.side < 0i8 {
+            below_cnt = below_cnt + 1u8
+        } else if ps.side > 0i8 {
+            above_cnt = above_cnt + 1u8
+        } else {
+            on_cnt = on_cnt + 1u8
+        }
+    }
+
+    if on_cnt >= 2u8 && tri_zero_area(x0, x1, x2, y0, y1, y2, z0, z1, z2) {
+        return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind: 5u8 }
+    }
+    if on_cnt == 3u8 {
+        return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind: 4u8 }
+    }
+    if on_cnt == 2u8 {
+        let on_v0: u64 = 0u64
+        let on_v1: u64 = 0u64
+        let found: u64 = 0u64
+        for oi in 0u64..3u64 {
+            if sides[oi] == 0i8 {
+                if found == 0u64 { on_v0 = oi } else { on_v1 = oi }
+                found = found + 1u64
+            }
+        }
+        let pax = xs[on_v0]
+        let pay = ys[on_v0]
+        let pbx = xs[on_v1]
+        let pby = ys[on_v1]
+        let ec = tri_edge_from_verts(on_v0, on_v1)
+        if pbx < pax || (pbx == pax && pby < pay) {
+            let tx = pax
+            let ty = pay
+            pax = pbx
+            pay = pby
+            pbx = tx
+            pby = ty
+        }
+        return TriPlaneRes { ax: pax, ay: pay, bx: pbx, by: pby, edge_a: ec, edge_b: ec, exact_preds: exact_cnt, kind: 3u8 }
+    }
+    if on_cnt == 1u8 && (above_cnt == 0u8 || below_cnt == 0u8) {
+        return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind: 2u8 }
+    }
+    if above_cnt == 0u8 || above_cnt == 3u8 {
+        let kind: u8 = if on_cnt == 1u8 { 2u8 } else { 0u8 }
+        return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind }
+    }
+
+    let mask: u32 = 0u32
+    if sides[0] == 1i8 { mask = mask | 1u32 }
+    if sides[1] == 1i8 { mask = mask | 2u32 }
+    if sides[2] == 1i8 { mask = mask | 4u32 }
+
+    let e0: u64 = 0u64
+    let e1: u64 = 2u64
+    if mask == 2u32 || mask == 5u32 { e0 = 0u64; e1 = 1u64 }
+    if mask == 3u32 || mask == 4u32 { e0 = 1u64; e1 = 2u64 }
+
+    let ea_v0: u64 = 0u64
+    let ea_v1: u64 = 1u64
+    let ea_kind: u8 = 1u8
+    if e0 == 1u64 { ea_v0 = 1u64; ea_v1 = 2u64; ea_kind = 2u8 }
+    if e0 == 2u64 { ea_v0 = 2u64; ea_v1 = 0u64; ea_kind = 3u8 }
+
+    let eb_v0: u64 = 0u64
+    let eb_v1: u64 = 1u64
+    let eb_kind: u8 = 1u8
+    if e1 == 1u64 { eb_v0 = 1u64; eb_v1 = 2u64; eb_kind = 2u8 }
+    if e1 == 2u64 { eb_v0 = 2u64; eb_v1 = 0u64; eb_kind = 3u8 }
+
+    let ax_r: f64 = 0.0
+    let ay_r: f64 = 0.0
+    if sides[ea_v0] == 0i8 {
+        ax_r = xs[ea_v0]; ay_r = ys[ea_v0]
+    } else if sides[ea_v1] == 0i8 {
+        ax_r = xs[ea_v1]; ay_r = ys[ea_v1]
+    } else {
+        let lo = if sides[ea_v0] == 1i8 { ea_v1 } else { ea_v0 }
+        let hi = if sides[ea_v0] == 1i8 { ea_v0 } else { ea_v1 }
+        let below = -dists[lo]
+        let above = dists[hi]
+        if below <= 0.0 || above <= 0.0 {
+            return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind: 254u8 }
+        }
+        let near = if above < below { hi } else { lo }
+        let far = if above < below { lo } else { hi }
+        let t = std.f64.min(below, above) / (below + above)
+        ax_r = (xs[near] + t * (xs[far] - xs[near])) + 0.0
+        ay_r = (ys[near] + t * (ys[far] - ys[near])) + 0.0
+    }
+
+    let bx_r: f64 = 0.0
+    let by_r: f64 = 0.0
+    if sides[eb_v0] == 0i8 {
+        bx_r = xs[eb_v0]; by_r = ys[eb_v0]
+    } else if sides[eb_v1] == 0i8 {
+        bx_r = xs[eb_v1]; by_r = ys[eb_v1]
+    } else {
+        let lo2 = if sides[eb_v0] == 1i8 { eb_v1 } else { eb_v0 }
+        let hi2 = if sides[eb_v0] == 1i8 { eb_v0 } else { eb_v1 }
+        let below2 = -dists[lo2]
+        let above2 = dists[hi2]
+        if below2 <= 0.0 || above2 <= 0.0 {
+            return TriPlaneRes { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, edge_a: 0u8, edge_b: 0u8, exact_preds: exact_cnt, kind: 254u8 }
+        }
+        let near2 = if above2 < below2 { hi2 } else { lo2 }
+        let far2 = if above2 < below2 { lo2 } else { hi2 }
+        let t2 = std.f64.min(below2, above2) / (below2 + above2)
+        bx_r = (xs[near2] + t2 * (xs[far2] - xs[near2])) + 0.0
+        by_r = (ys[near2] + t2 * (ys[far2] - ys[near2])) + 0.0
+    }
+
+    if bx_r < ax_r || (bx_r == ax_r && by_r < ay_r) {
+        let tx = ax_r; let ty = ay_r; let te = ea_kind
+        ax_r = bx_r; ay_r = by_r; ea_kind = eb_kind
+        bx_r = tx; by_r = ty; eb_kind = te
+    }
+    if (ax_r == bx_r && ay_r == by_r) || tri_zero_area(x0, x1, x2, y0, y1, y2, z0, z1, z2) {
+        return TriPlaneRes { ax: ax_r, ay: ay_r, bx: bx_r, by: by_r, edge_a: ea_kind, edge_b: eb_kind, exact_preds: exact_cnt, kind: 5u8 }
+    }
+    TriPlaneRes { ax: ax_r, ay: ay_r, bx: bx_r, by: by_r, edge_a: ea_kind, edge_b: eb_kind, exact_preds: exact_cnt, kind: 1u8 }
+}
+
+// === Stage 1: Layer Spans ===
+
+@inline
+fn lower_bound_i64(layers: [i64], key: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = layers.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if layers[mid] < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+pub fn m1_build_spans(m: Mesh, s: Schedule, mut r: M1Result) -> i32 {
+    let tri_n = m.tri_ids.len()
+    let layer_n = s.layer_z.len()
+    let v_n = m.vertex_z.len()
+    if layer_n == 0u64 || tri_n == 0u64 || v_n == 0u64 { return -1i32 }
+    if tri_n > 0xffff_ffffu64 || layer_n > 0xffff_ffffu64 { return -1i32 }
+    if s.layer_ids.len() != layer_n { return -1i32 }
+    if m.tri_a.len() != tri_n || m.tri_b.len() != tri_n || m.tri_c.len() != tri_n { return -1i32 }
+    if m.vertex_x.len() != v_n || m.vertex_y.len() != v_n { return -1i32 }
+
+    let prev_lz = s.layer_z[0]
+    if prev_lz < -MAX_PLANAR_UM || prev_lz > MAX_PLANAR_UM { return -5i32 }
+    for vli in 1u64..layer_n {
+        let cur_lz = s.layer_z[vli]
+        if cur_lz < -MAX_PLANAR_UM || cur_lz > MAX_PLANAR_UM || cur_lz <= prev_lz { return -5i32 }
+        prev_lz = cur_lz
+    }
+
+    let step: i64 = 0i64
+    let inv_step: f64 = 0.0
+    if layer_n >= 2u64 {
+        let d0 = s.layer_z[1] - s.layer_z[0]
+        if d0 > 0i64 {
+            let regular = true
+            for li in 2u64..layer_n {
+                if (s.layer_z[li] - s.layer_z[li - 1u64]) != d0 {
+                    regular = false
+                    break
+                }
+            }
+            if regular {
+                step = d0
+                inv_step = 1.0 / d0.to_f64()
+            }
+        }
+    }
+    let z0_l = s.layer_z[0]
+    let z0_f = z0_l.to_f64()
+    let z_last_l = s.layer_z[layer_n - 1u64]
+    let z_last_f = z_last_l.to_f64()
+    let z1_l = if layer_n >= 2u64 { s.layer_z[1] } else { z0_l }
+    let z1_f = z1_l.to_f64()
+    let step_f = step.to_f64()
+
+    r.scratch_counts.clear()
+    r.scratch_cursor.clear()
+    r.tri_ranges.clear()
+    r.span_layers.clear()
+    r.span_tri_idx.clear()
+    r.span_tri_ids.clear()
+    let sc_counts = Vec.with_capacity<u64>(layer_n + 1u64)
+    let sc_cursor = Vec.with_capacity<u64>(layer_n + 1u64)
+    for _ in 0u64..(layer_n + 1u64) {
+        sc_counts.push(0u64)
+        sc_cursor.push(0u64)
+    }
+    let tri_ranges = Vec.with_capacity<SpanRange>(tri_n)
+    let span_layers = Vec.with_capacity<LayerDesc>(layer_n)
+
+    let lz_view: [i64] = s.layer_z
+    let vz_view: [f64] = m.vertex_z
+    let ta_view: [u32] = m.tri_a
+    let tb_view: [u32] = m.tri_b
+    let tc_view: [u32] = m.tri_c
+
+    for ti in 0u64..tri_n {
+        let ia = ta_view[ti].to_u64()
+        let ib = tb_view[ti].to_u64()
+        let ic = tc_view[ti].to_u64()
+        if ia >= v_n || ib >= v_n || ic >= v_n { return -2i32 }
+        let az = vz_view[ia]
+        let bz = vz_view[ib]
+        let cz = vz_view[ic]
+        let sz0 = az * 1000.0
+        let sz1 = bz * 1000.0
+        let sz2 = cz * 1000.0
+        if !(sz0 >= -1_000_000_000_000.0 && sz0 <= 1_000_000_000_000.0 &&
+             sz1 >= -1_000_000_000_000.0 && sz1 <= 1_000_000_000_000.0 &&
+             sz2 >= -1_000_000_000_000.0 && sz2 <= 1_000_000_000_000.0) {
+            return -6i32
+        }
+        let min_s = std.f64.min(sz0, std.f64.min(sz1, sz2))
+        let max_s = std.f64.max(sz0, std.f64.max(sz1, sz2))
+        if max_s < z0_f - 1.0 || min_s > z_last_f + 1.0 {
+            tri_ranges.push(SpanRange { first_layer: 0u32, layer_count: 0u32, kind: 0u8 })
+            continue
+        }
+        if step > 0i64 && min_s >= z1_f + 1.0 && max_s <= z_last_f - 1.0 {
+            let q_min = ((min_s - z1_f) * inv_step).to_i64()
+            let lo_min = (z1_l + q_min * step).to_f64()
+            if min_s >= lo_min + 1.0 && min_s <= lo_min + step_f - 1.0 {
+                let q_max = ((max_s - z1_f) * inv_step).to_i64()
+                let lo_max = (z1_l + q_max * step).to_f64()
+                if max_s >= lo_max + 1.0 && max_s <= lo_max + step_f - 1.0 {
+                    if q_min == q_max {
+                        tri_ranges.push(SpanRange { first_layer: 0u32, layer_count: 0u32, kind: 0u8 })
+                        continue
+                    }
+                    let fl_r = (2i64 + q_min).to_u64()
+                    let el_r = (2i64 + q_max).to_u64()
+                    if fl_r < layer_n && el_r <= layer_n && el_r > fl_r {
+                        tri_ranges.push(SpanRange { first_layer: fl_r.to_u32(), layer_count: (el_r - fl_r).to_u32(), kind: 1u8 })
+                        sc_counts[fl_r] = sc_counts[fl_r] + 1u64
+                        sc_counts[el_r] = sc_counts[el_r] - 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        if (max_s - min_s) <= 1.0 {
+            let pkey = std.f64.round(min_s).to_i64()
+            let pkey_hi = std.f64.round(max_s).to_i64()
+            if pkey == pkey_hi {
+                let li2 = lower_bound_i64(lz_view, pkey)
+                if li2 < layer_n && lz_view[li2] == pkey {
+                    let min_z = std.f64.min(az, std.f64.min(bz, cz))
+                    let max_z = std.f64.max(az, std.f64.max(bz, cz))
+                    let kind: u8 = 2u8
+                    let rep = if az == bz || az == cz { az } else { bz }
+                    if min_z != max_z && (az == bz || az == cz || bz == cz) && plane_side_exact(rep, pkey) == 0i8 {
+                        kind = 1u8
+                    } else if (max_z - min_z) > 0.00001 && plane_side_exact(min_z, pkey) == -1i8 && plane_side_exact(max_z, pkey) == 1i8 {
+                        kind = 1u8
+                    }
+                    tri_ranges.push(SpanRange { first_layer: li2.to_u32(), layer_count: 1u32, kind })
+                    sc_counts[li2] = sc_counts[li2] + 1u64
+                    sc_counts[li2 + 1u64] = sc_counts[li2 + 1u64] - 1u64
+                    continue
+                }
+                tri_ranges.push(SpanRange { first_layer: 0u32, layer_count: 0u32, kind: 0u8 })
+                continue
+            }
+        }
+        let min_k = std.f64.floor(min_s).to_i64()
+        let max_k = std.f64.ceil(max_s).to_i64()
+        let fl = lower_bound_i64(lz_view, min_k)
+        let el = lower_bound_i64(lz_view, max_k)
+        if el < layer_n && lz_view[el] == max_k && max_s == max_k.to_f64() {
+            let max_z2 = std.f64.max(az, std.f64.max(bz, cz))
+            if plane_side_exact(max_z2, max_k) == 1i8 {
+                el = el + 1u64
+            }
+        }
+        if el > fl {
+            tri_ranges.push(SpanRange { first_layer: fl.to_u32(), layer_count: (el - fl).to_u32(), kind: 1u8 })
+            sc_counts[fl] = sc_counts[fl] + 1u64
+            sc_counts[el] = sc_counts[el] - 1u64
+        } else {
+            tri_ranges.push(SpanRange { first_layer: 0u32, layer_count: 0u32, kind: 0u8 })
+        }
+    }
+
+    let running: u64 = 0u64
+    let pair_off: u64 = 0u64
+    for lk in 0u64..layer_n {
+        running = running + sc_counts[lk]
+        if running > 0xffff_ffffu64 { return -7i32 }
+        if running > (1_000_000_000u64 - pair_off) { return -7i32 }
+        span_layers.push(LayerDesc { offset: pair_off, count: running.to_u32() })
+        sc_cursor[lk] = pair_off
+        pair_off = pair_off + running
+    }
+    r.span_pair_count = pair_off
+    for _ in 0u64..pair_off {
+        r.span_tri_idx.push(0u32)
+        r.span_tri_ids.push(0u64)
+    }
+
+    let tr_view: [SpanRange] = tri_ranges
+    let tids_view: [u64] = m.tri_ids
+    for tj in 0u64..tri_n {
+        let rng = tr_view[tj]
+        if rng.layer_count == 0u32 { continue }
+        let tid = tids_view[tj]
+        let first = rng.first_layer.to_u64()
+        let end_l = first + rng.layer_count.to_u64()
+        for li3 in first..end_l {
+            let dst = sc_cursor[li3]
+            r.span_tri_idx[dst] = tj.to_u32()
+            r.span_tri_ids[dst] = tid
+            sc_cursor[li3] = dst + 1u64
+        }
+    }
+    r.tri_ranges = move tri_ranges
+    r.span_layers = move span_layers
+    r.scratch_counts = move sc_counts
+    r.scratch_cursor = move sc_cursor
+    0i32
+}
+
+// === Stage 2: CPU Intersections ===
+
+@overflow(wrap)
+pub fn m1_build_intersections(m: Mesh, s: Schedule, mut r: M1Result) -> i32 {
+    let layer_n = s.layer_z.len()
+    let tri_n = m.tri_ids.len()
+    let v_n = m.vertex_z.len()
+    let pair_n = r.span_pair_count
+    if layer_n == 0u64 || tri_n == 0u64 || v_n == 0u64 { return -1i32 }
+
+    let vx_s: [f64] = m.vertex_x
+    let vy_s: [f64] = m.vertex_y
+    let vz_s: [f64] = m.vertex_z
+    let ta_s: [u32] = m.tri_a
+    let tb_s: [u32] = m.tri_b
+    let tc_s: [u32] = m.tri_c
+    let tids_s: [u64] = m.tri_ids
+    let lz_s: [i64] = s.layer_z
+    let lids_s: [u64] = s.layer_ids
+
+    for vi in 0u64..v_n {
+        if !(std.f64.abs(vx_s[vi] * 1000.0) <= 1_000_000_000_000.0 &&
+             std.f64.abs(vy_s[vi] * 1000.0) <= 1_000_000_000_000.0 &&
+             std.f64.abs(vz_s[vi]) <= 1_000_000_000.0) {
+            return -14i32
+        }
+    }
+
+    r.isect_layers.clear()
+    r.raw_layer_idx.clear()
+    r.raw_tri_idx.clear()
+    r.raw_seg_ids.clear()
+    r.raw_tri_ids.clear()
+    r.raw_edge_a.clear()
+    r.raw_edge_b.clear()
+    r.raw_x0.clear()
+    r.raw_y0.clear()
+    r.raw_x1.clear()
+    r.raw_y1.clear()
+    r.planar_cands.clear()
+
+    r.isect_layers.reserve(layer_n)
+    r.raw_layer_idx.reserve(pair_n)
+    r.raw_tri_idx.reserve(pair_n)
+    r.raw_seg_ids.reserve(pair_n)
+    r.raw_tri_ids.reserve(pair_n)
+    r.raw_edge_a.reserve(pair_n)
+    r.raw_edge_b.reserve(pair_n)
+    r.raw_x0.reserve(pair_n)
+    r.raw_y0.reserve(pair_n)
+    r.raw_x1.reserve(pair_n)
+    r.raw_y1.reserve(pair_n)
+
+    let fc_u = std.f64.from_bits(F64_U_BITS)
+    let fc_margin = (6.0 * 2.0 * 1_000_000_000_000.0) * fc_u
+    let fc_f64_min = std.f64.from_bits(F64_MIN_NORMAL)
+    let fc_area_k = 8.0 * fc_u
+    let fnv_prefix_1 = fnv_u32_le(FNV_OFFSET, 1u32)
+
+    let seg_total: u64 = 0u64
+    let planar_total: u64 = 0u64
+    let tan_total: u64 = 0u64
+    let deg_total: u64 = 0u64
+    let exact_total: u64 = 0u64
+
+    for li in 0u64..layer_n {
+        let desc = r.span_layers[li]
+        let lz = lz_s[li]
+        let lz_f = lz.to_f64()
+        let lid = lids_s[li]
+        let base = desc.offset
+        let end_p = base + desc.count.to_u64()
+        let seg_start = seg_total
+        let plan_start = planar_total
+        let li_u32 = li.to_u32()
+
+        for pi in base..end_p {
+            let ti = r.span_tri_idx[pi].to_u64()
+            let tid = r.span_tri_ids[pi]
+            if ti >= tri_n || tids_s[ti] != tid { return -15i32 }
+            let rng = r.tri_ranges[ti]
+            let ia = ta_s[ti].to_u64()
+            let ib = tb_s[ti].to_u64()
+            let ic = tc_s[ti].to_u64()
+            let x0 = vx_s[ia]; let x1 = vx_s[ib]; let x2 = vx_s[ic]
+            let y0 = vy_s[ia]; let y1 = vy_s[ib]; let y2 = vy_s[ic]
+            let z0 = vz_s[ia]; let z1 = vz_s[ib]; let z2 = vz_s[ic]
+
+            if rng.kind == 2u8 {
+                if tri_zero_area(x0, x1, x2, y0, y1, y2, z0, z1, z2) {
+                    deg_total = deg_total + 1u64
+                    continue
+                }
+                let pkind: u8 = 1u8
+                if z0 == z1 && z0 == z2 {
+                    exact_total = exact_total + 1u64
+                    if plane_side_exact(z0, lz) == 0i8 {
+                        pkind = 3u8
+                    }
+                }
+                r.planar_cands.push(PlanarCand { layer_index: li_u32, triangle_index: ti.to_u32(), triangle_id: tid, kind: pkind, source_edge: 0u8 })
+                planar_total = planar_total + 1u64
+                continue
+            }
+
+            let d0 = std.f64.fma(z0, 1000.0, -lz_f)
+            let d1 = std.f64.fma(z1, 1000.0, -lz_f)
+            let d2 = std.f64.fma(z2, 1000.0, -lz_f)
+            if std.f64.abs(d0) > fc_margin && std.f64.abs(d1) > fc_margin && std.f64.abs(d2) > fc_margin {
+                let mask_f: u32 = 0u32
+                if d0 > 0.0 { mask_f = mask_f | 1u32 }
+                if d1 > 0.0 { mask_f = mask_f | 2u32 }
+                if d2 > 0.0 { mask_f = mask_f | 4u32 }
+                if mask_f == 0u32 || mask_f == 7u32 { continue }
+
+                let ea_f: u8 = 1u8
+                let eb_f: u8 = 3u8
+                let a0x = x0; let a0y = y0; let a0d = d0
+                let a1x = x1; let a1y = y1; let a1d = d1
+                let b0x = x2; let b0y = y2; let b0d = d2
+                let b1x = x0; let b1y = y0; let b1d = d0
+                if mask_f == 2u32 || mask_f == 5u32 {
+                    ea_f = 1u8; eb_f = 2u8
+                    b0x = x1; b0y = y1; b0d = d1
+                    b1x = x2; b1y = y2; b1d = d2
+                } else if mask_f == 3u32 || mask_f == 4u32 {
+                    ea_f = 2u8; eb_f = 3u8
+                    a0x = x1; a0y = y1; a0d = d1
+                    a1x = x2; a1y = y2; a1d = d2
+                }
+                let bel_a = std.f64.abs(a0d)
+                let abv_a = std.f64.abs(a1d)
+                let ta_f = std.f64.min(bel_a, abv_a) / (bel_a + abv_a)
+                let fx0: f64 = if abv_a < bel_a || (abv_a == bel_a && a0d > 0.0) {
+                    (a1x + ta_f * (a0x - a1x)) + 0.0
+                } else {
+                    (a0x + ta_f * (a1x - a0x)) + 0.0
+                }
+                let fy0: f64 = if abv_a < bel_a || (abv_a == bel_a && a0d > 0.0) {
+                    (a1y + ta_f * (a0y - a1y)) + 0.0
+                } else {
+                    (a0y + ta_f * (a1y - a0y)) + 0.0
+                }
+
+                let bel_b = std.f64.abs(b0d)
+                let abv_b = std.f64.abs(b1d)
+                let tb_f = std.f64.min(bel_b, abv_b) / (bel_b + abv_b)
+                let fx1: f64 = if abv_b < bel_b || (abv_b == bel_b && b0d > 0.0) {
+                    (b1x + tb_f * (b0x - b1x)) + 0.0
+                } else {
+                    (b0x + tb_f * (b1x - b0x)) + 0.0
+                }
+                let fy1: f64 = if abv_b < bel_b || (abv_b == bel_b && b0d > 0.0) {
+                    (b1y + tb_f * (b0y - b1y)) + 0.0
+                } else {
+                    (b0y + tb_f * (b1y - b0y)) + 0.0
+                }
+
+                if fx1 < fx0 || (fx1 == fx0 && fy1 < fy0) {
+                    let tfx = fx0; let tfy = fy0; let tfe = ea_f
+                    fx0 = fx1; fy0 = fy1; ea_f = eb_f
+                    fx1 = tfx; fy1 = tfy; eb_f = tfe
+                }
+                if fx0 == fx1 && fy0 == fy1 {
+                    deg_total = deg_total + 1u64
+                    continue
+                }
+                let abx_f = x1 - x0; let aby_f = y1 - y0
+                let acx_f = x2 - x0; let acy_f = y2 - y0
+                let lxy_f = abx_f * acy_f; let rxy_f = aby_f * acx_f
+                let has_area_f = std.f64.abs(lxy_f - rxy_f) > std.f64.max(fc_f64_min, fc_area_k * (std.f64.abs(lxy_f) + std.f64.abs(rxy_f)))
+                if !has_area_f {
+                    let abz_f = z1 - z0; let acz_f = z2 - z0
+                    let lyz_f = aby_f * acz_f; let ryz_f = abz_f * acy_f
+                    let lzx_f = abz_f * acx_f; let rzx_f = abx_f * acz_f
+                    has_area_f =
+                        (std.f64.abs(lyz_f - ryz_f) > std.f64.max(fc_f64_min, fc_area_k * (std.f64.abs(lyz_f) + std.f64.abs(ryz_f)))) ||
+                        (std.f64.abs(lzx_f - rzx_f) > std.f64.max(fc_f64_min, fc_area_k * (std.f64.abs(lzx_f) + std.f64.abs(rzx_f))))
+                }
+                if has_area_f {
+                    let sid_f = fnv_u64_le(fnv_prefix_1, tid)
+                    sid_f = fnv_u8(sid_f, 6u8)
+                    sid_f = fnv_u64_le(sid_f, lid)
+                    if sid_f == 0u64 { sid_f = 1u64 }
+                    r.raw_layer_idx.push(li_u32)
+                    r.raw_tri_idx.push(ti.to_u32())
+                    r.raw_seg_ids.push(sid_f)
+                    r.raw_tri_ids.push(tid)
+                    r.raw_edge_a.push(ea_f)
+                    r.raw_edge_b.push(eb_f)
+                    r.raw_x0.push(fx0)
+                    r.raw_y0.push(fy0)
+                    r.raw_x1.push(fx1)
+                    r.raw_y1.push(fy1)
+                    seg_total = seg_total + 1u64
+                    continue
+                }
+            }
+
+            let res = tri_plane_intersect(x0, x1, x2, y0, y1, y2, z0, z1, z2, lz)
+            exact_total = exact_total + res.exact_preds.to_u64()
+            if res.kind == 1u8 {
+                let sid = stable_id_child_seg(tid, lid)
+                r.raw_layer_idx.push(li_u32)
+                r.raw_tri_idx.push(ti.to_u32())
+                r.raw_seg_ids.push(sid)
+                r.raw_tri_ids.push(tid)
+                r.raw_edge_a.push(res.edge_a)
+                r.raw_edge_b.push(res.edge_b)
+                r.raw_x0.push(res.ax)
+                r.raw_y0.push(res.ay)
+                r.raw_x1.push(res.bx)
+                r.raw_y1.push(res.by)
+                seg_total = seg_total + 1u64
+            } else if res.kind == 3u8 || res.kind == 4u8 {
+                let pk2: u8 = if res.kind == 4u8 { 3u8 } else { 2u8 }
+                r.planar_cands.push(PlanarCand { layer_index: li_u32, triangle_index: ti.to_u32(), triangle_id: tid, kind: pk2, source_edge: res.edge_a })
+                planar_total = planar_total + 1u64
+            } else if res.kind == 2u8 {
+                tan_total = tan_total + 1u64
+            } else if res.kind == 5u8 {
+                deg_total = deg_total + 1u64
+            } else if res.kind >= 254u8 {
+                return -12i32
+            }
+        }
+        r.isect_layers.push(IsectLayer {
+            seg_offset: seg_start,
+            planar_offset: plan_start,
+            seg_count: (seg_total - seg_start).to_u32(),
+            planar_count: (planar_total - plan_start).to_u32(),
+        })
+    }
+
+    r.raw_seg_count = seg_total
+    r.planar_count = planar_total
+    r.tangent_count = tan_total
+    r.degenerate_count = deg_total
+    r.exact_pred_count = exact_total
+    0i32
+}
+
+// === Stage 3: Snapped Segments ===
+
+@inline
+fn sort_key_less(a: SortKey, b: SortKey) -> bool {
+    if a.x0 != b.x0 { return a.x0 < b.x0 }
+    if a.y0 != b.y0 { return a.y0 < b.y0 }
+    if a.x1 != b.x1 { return a.x1 < b.x1 }
+    if a.y1 != b.y1 { return a.y1 < b.y1 }
+    if a.triangle_id != b.triangle_id { return a.triangle_id < b.triangle_id }
+    if a.edge_a != b.edge_a { return a.edge_a < b.edge_a }
+    if a.edge_b != b.edge_b { return a.edge_b < b.edge_b }
+    a.segment_id < b.segment_id
+}
+
+fn sort_layer_keys(mut sk: Vec<SortKey>, lo_in: u64, hi_in: u64) {
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    st_lo[0] = lo_in
+    st_hi[0] = hi_in
+
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        while (hi - lo) > 16u64 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1u64
+            if sort_key_less(sk[mid], sk[lo]) {
+                let tmp = sk[mid]; sk[mid] = sk[lo]; sk[lo] = tmp
+            }
+            if sort_key_less(sk[last], sk[lo]) {
+                let tmp = sk[last]; sk[last] = sk[lo]; sk[lo] = tmp
+            }
+            if sort_key_less(sk[last], sk[mid]) {
+                let tmp = sk[last]; sk[last] = sk[mid]; sk[mid] = tmp
+            }
+            let pivot = sk[mid]
+            let i = lo
+            let j = last
+            let done_empty = false
+            while true {
+                while sort_key_less(sk[i], pivot) {
+                    i = i + 1u64
+                }
+                while sort_key_less(pivot, sk[j]) {
+                    if j == 0u64 { break }
+                    j = j - 1u64
+                }
+                if i <= j {
+                    let tmp = sk[i]; sk[i] = sk[j]; sk[j] = tmp
+                    i = i + 1u64
+                    if j == 0u64 {
+                        done_empty = true
+                        break
+                    }
+                    j = j - 1u64
+                } else {
+                    break
+                }
+            }
+            if done_empty {
+                lo = i
+                continue
+            }
+            let l_lo = lo
+            let l_hi = j + 1u64
+            let r_lo = i
+            let r_hi = hi
+            let lsz = if l_hi > l_lo { l_hi - l_lo } else { 0u64 }
+            let rsz = if r_hi > r_lo { r_hi - r_lo } else { 0u64 }
+            if lsz < rsz {
+                if rsz > 1u64 {
+                    st_lo[sp] = r_lo; st_hi[sp] = r_hi; sp = sp + 1u64
+                }
+                lo = l_lo; hi = l_hi
+            } else {
+                if lsz > 1u64 {
+                    st_lo[sp] = l_lo; st_hi[sp] = l_hi; sp = sp + 1u64
+                }
+                lo = r_lo; hi = r_hi
+            }
+        }
+        if hi > lo + 1u64 {
+            for a in (lo + 1u64)..hi {
+                let key = sk[a]
+                let b = a
+                while b > lo && sort_key_less(key, sk[b - 1u64]) {
+                    sk[b] = sk[b - 1u64]
+                    b = b - 1u64
+                }
+                sk[b] = key
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn bucket_sort_layer_keys(mut sk: Vec<SortKey>, mut tmp: Vec<SortKey>, lo: u64, hi: u64, min_x: i64, max_x: i64) {
+    let n = hi - lo
+    if n < 64u64 || max_x <= min_x {
+        if n > 1u64 { sort_layer_keys(mut sk, lo, hi) }
+        return
+    }
+    let span_u: u64 = (max_x - min_x).to_u64()
+    if span_u == 0xffff_ffff_ffff_ffffu64 || span_u > 2_000_000_000_000u64 {
+        sort_layer_keys(mut sk, lo, hi)
+        return
+    }
+    let denom: u64 = span_u + 1u64
+    let counts: [u64; 256] = [0u64; 256]
+    let offs: [u64; 256] = [0u64; 256]
+    for i in lo..hi {
+        let bx: u64 = ((sk[i].x0 - min_x).to_u64() * 256u64) / denom
+        let b: u64 = if bx >= 256u64 { 255u64 } else { bx }
+        counts[b] = counts[b] + 1u64
+    }
+    let run: u64 = 0u64
+    for b in 0u64..256u64 {
+        offs[b] = run
+        run = run + counts[b]
+    }
+    tmp.clear()
+    let cur: [u64; 256] = offs
+    for _ in 0u64..n {
+        tmp.push(sk[lo])
+    }
+    for i in lo..hi {
+        let item = sk[i]
+        let bx: u64 = ((item.x0 - min_x).to_u64() * 256u64) / denom
+        let b: u64 = if bx >= 256u64 { 255u64 } else { bx }
+        let dst = cur[b]
+        tmp[dst] = item
+        cur[b] = dst + 1u64
+    }
+    for i in 0u64..n {
+        sk[lo + i] = tmp[i]
+    }
+    let b_start = lo
+    for b in 0u64..256u64 {
+        let c = counts[b]
+        if c > 1u64 {
+            sort_layer_keys(mut sk, b_start, b_start + c)
+        }
+        b_start = b_start + c
+    }
+}
+
+pub fn m1_build_snapped(s: Schedule, mut r: M1Result) -> i32 {
+    let layer_n = s.layer_z.len()
+    let raw_n = r.raw_seg_count
+
+    r.snap_layers.clear()
+    r.sort_keys.clear()
+    r.snap_layer_idx.clear()
+    r.snap_tri_idx.clear()
+    r.snap_seg_ids.clear()
+    r.snap_tri_ids.clear()
+    r.snap_edge_a.clear()
+    r.snap_edge_b.clear()
+    r.snap_x0.clear()
+    r.snap_y0.clear()
+    r.snap_x1.clear()
+    r.snap_y1.clear()
+    r.snap_err_x0.clear()
+    r.snap_err_y0.clear()
+    r.snap_err_x1.clear()
+    r.snap_err_y1.clear()
+
+    r.snap_layers.reserve(layer_n)
+    r.sort_keys.reserve(raw_n)
+    r.snap_layer_idx.reserve(raw_n)
+    r.snap_tri_idx.reserve(raw_n)
+    r.snap_seg_ids.reserve(raw_n)
+    r.snap_tri_ids.reserve(raw_n)
+    r.snap_edge_a.reserve(raw_n)
+    r.snap_edge_b.reserve(raw_n)
+    r.snap_x0.reserve(raw_n)
+    r.snap_y0.reserve(raw_n)
+    r.snap_x1.reserve(raw_n)
+    r.snap_y1.reserve(raw_n)
+    r.snap_err_x0.reserve(raw_n)
+    r.snap_err_y0.reserve(raw_n)
+    r.snap_err_x1.reserve(raw_n)
+    r.snap_err_y1.reserve(raw_n)
+
+    let tmp_keys = Vec.with_capacity<SortKey>(4096u64)
+    let raw_x0_v: [f64] = r.raw_x0
+    let raw_y0_v: [f64] = r.raw_y0
+    let raw_x1_v: [f64] = r.raw_x1
+    let raw_y1_v: [f64] = r.raw_y1
+    let raw_l_v: [u32] = r.raw_layer_idx
+    let raw_t_v: [u32] = r.raw_tri_idx
+    let raw_sid_v: [u64] = r.raw_seg_ids
+    let raw_tid_v: [u64] = r.raw_tri_ids
+    let raw_ea_v: [u8] = r.raw_edge_a
+    let raw_eb_v: [u8] = r.raw_edge_b
+
+    let kept_total: u64 = 0u64
+    let collapsed_total: u64 = 0u64
+    let max_err: f64 = 0.0
+
+    for li in 0u64..layer_n {
+        let il = r.isect_layers[li]
+        let base = il.seg_offset
+        let cnt = il.seg_count.to_u64()
+        let write_base = kept_total
+        let layer_kept: u64 = 0u64
+        let li_u32 = li.to_u32()
+        let min_x: i64 = 1_000_000_000_001i64
+        let max_x: i64 = -1_000_000_000_001i64
+
+        for si in 0u64..cnt {
+            let ri = base + si
+            let tid = raw_tid_v[ri]
+            let sid = raw_sid_v[ri]
+            let ea = raw_ea_v[ri]
+            let eb = raw_eb_v[ri]
+            if raw_l_v[ri] != li_u32 || tid == 0u64 || sid == 0u64 || ea < 1u8 || ea > 3u8 || eb < 1u8 || eb > 3u8 {
+                return -23i32
+            }
+            let x0_um = raw_x0_v[ri] * 1000.0
+            let y0_um = raw_y0_v[ri] * 1000.0
+            let x1_um = raw_x1_v[ri] * 1000.0
+            let y1_um = raw_y1_v[ri] * 1000.0
+            if !(std.f64.abs(x0_um) <= 1_000_000_000_000.0 &&
+                 std.f64.abs(y0_um) <= 1_000_000_000_000.0 &&
+                 std.f64.abs(x1_um) <= 1_000_000_000_000.0 &&
+                 std.f64.abs(y1_um) <= 1_000_000_000_000.0) {
+                return -20i32
+            }
+            let x0 = std.f64.round(x0_um).to_i64()
+            let y0 = std.f64.round(y0_um).to_i64()
+            let x1 = std.f64.round(x1_um).to_i64()
+            let y1 = std.f64.round(y1_um).to_i64()
+            let ex0 = x0.to_f64() - x0_um
+            let ey0 = y0.to_f64() - y0_um
+            let ex1 = x1.to_f64() - x1_um
+            let ey1 = y1.to_f64() - y1_um
+            let rev: u8 = 0u8
+            if x1 < x0 || (x1 == x0 && y1 < y0) {
+                rev = 1u8
+                let tx = x0; let ty = y0; x0 = x1; y0 = y1; x1 = tx; y1 = ty
+                let te = ea; ea = eb; eb = te
+                let tex = ex0; ex0 = ex1; ex1 = tex
+                let tey = ey0; ey0 = ey1; ey1 = tey
+            }
+            let em = std.f64.max(
+                std.f64.max(std.f64.abs(ex0), std.f64.abs(ey0)),
+                std.f64.max(std.f64.abs(ex1), std.f64.abs(ey1)),
+            )
+            if em > max_err { max_err = em }
+            if x0 == x1 && y0 == y1 {
+                collapsed_total = collapsed_total + 1u64
+                continue
+            }
+            if x0 < min_x { min_x = x0 }
+            if x0 > max_x { max_x = x0 }
+            r.sort_keys.push(SortKey {
+                x0, y0, x1, y1,
+                triangle_id: tid,
+                segment_id: sid,
+                edge_a: ea,
+                edge_b: eb,
+                reversed: rev,
+                index: si.to_u32(),
+            })
+            layer_kept = layer_kept + 1u64
+        }
+
+        if layer_kept > 1u64 {
+            bucket_sort_layer_keys(mut r.sort_keys, mut tmp_keys, write_base, write_base + layer_kept, min_x, max_x)
+        }
+
+        for wi in 0u64..layer_kept {
+            let k = r.sort_keys[write_base + wi]
+            let ri2 = base + k.index.to_u64()
+            let rx0_c = raw_x0_v[ri2] * 1000.0
+            let ry0_c = raw_y0_v[ri2] * 1000.0
+            let rx1_c = raw_x1_v[ri2] * 1000.0
+            let ry1_c = raw_y1_v[ri2] * 1000.0
+            if k.reversed != 0u8 {
+                let tx = rx0_c; rx0_c = rx1_c; rx1_c = tx
+                let ty = ry0_c; ry0_c = ry1_c; ry1_c = ty
+            }
+            r.snap_layer_idx.push(li_u32)
+            r.snap_tri_idx.push(raw_t_v[ri2])
+            r.snap_seg_ids.push(k.segment_id)
+            r.snap_tri_ids.push(k.triangle_id)
+            r.snap_edge_a.push(k.edge_a)
+            r.snap_edge_b.push(k.edge_b)
+            r.snap_x0.push(k.x0)
+            r.snap_y0.push(k.y0)
+            r.snap_x1.push(k.x1)
+            r.snap_y1.push(k.y1)
+            r.snap_err_x0.push(k.x0.to_f64() - rx0_c)
+            r.snap_err_y0.push(k.y0.to_f64() - ry0_c)
+            r.snap_err_x1.push(k.x1.to_f64() - rx1_c)
+            r.snap_err_y1.push(k.y1.to_f64() - ry1_c)
+        }
+
+        r.snap_layers.push(LayerDesc { offset: write_base, count: layer_kept.to_u32() })
+        kept_total = kept_total + layer_kept
+    }
+
+    r.snap_kept_count = kept_total
+    r.snap_collapsed_count = collapsed_total
+    r.snap_max_err = max_err
+    0i32
+}
+
+// === Hashes (bit-exact match with odin_ref) ===
+
+pub fn hash_spans(r: M1Result) -> u64 {
+    let h = FNV_OFFSET
+    for rng in r.tri_ranges {
+        h = fnv_u32_le(h, rng.first_layer)
+        h = fnv_u32_le(h, rng.layer_count)
+        h = fnv_u8(h, rng.kind)
+    }
+    for l in r.span_layers {
+        h = fnv_u64_le(h, l.offset)
+        h = fnv_u32_le(h, l.count)
+    }
+    for idx in r.span_tri_idx {
+        h = fnv_u32_le(h, idx)
+    }
+    h
+}
+
+pub fn hash_isect(r: M1Result) -> u64 {
+    let h = FNV_OFFSET
+    for l in r.isect_layers {
+        h = fnv_u64_le(h, l.seg_offset)
+        h = fnv_u64_le(h, l.planar_offset)
+        h = fnv_u32_le(h, l.seg_count)
+        h = fnv_u32_le(h, l.planar_count)
+    }
+    for i in 0u64..r.raw_seg_count {
+        h = fnv_u32_le(h, r.raw_layer_idx[i])
+        h = fnv_u32_le(h, r.raw_tri_idx[i])
+        h = fnv_u64_le(h, r.raw_seg_ids[i])
+        h = fnv_u64_le(h, r.raw_tri_ids[i])
+        h = fnv_u8(h, r.raw_edge_a[i])
+        h = fnv_u8(h, r.raw_edge_b[i])
+        h = fnv_f64_le(h, r.raw_x0[i])
+        h = fnv_f64_le(h, r.raw_y0[i])
+        h = fnv_f64_le(h, r.raw_x1[i])
+        h = fnv_f64_le(h, r.raw_y1[i])
+    }
+    for p in r.planar_cands {
+        h = fnv_u32_le(h, p.layer_index)
+        h = fnv_u32_le(h, p.triangle_index)
+        h = fnv_u64_le(h, p.triangle_id)
+        h = fnv_u8(h, p.kind)
+        h = fnv_u8(h, p.source_edge)
+    }
+    h
+}
+
+pub fn hash_snap(r: M1Result) -> u64 {
+    let h = FNV_OFFSET
+    for l in r.snap_layers {
+        h = fnv_u64_le(h, l.offset)
+        h = fnv_u32_le(h, l.count)
+    }
+    for i in 0u64..r.snap_kept_count {
+        h = fnv_u32_le(h, r.snap_layer_idx[i])
+        h = fnv_u32_le(h, r.snap_tri_idx[i])
+        h = fnv_u64_le(h, r.snap_seg_ids[i])
+        h = fnv_u64_le(h, r.snap_tri_ids[i])
+        h = fnv_u8(h, r.snap_edge_a[i])
+        h = fnv_u8(h, r.snap_edge_b[i])
+        h = fnv_i64_le(h, r.snap_x0[i])
+        h = fnv_i64_le(h, r.snap_y0[i])
+        h = fnv_i64_le(h, r.snap_x1[i])
+        h = fnv_i64_le(h, r.snap_y1[i])
+        h = fnv_f64_le(h, r.snap_err_x0[i])
+        h = fnv_f64_le(h, r.snap_err_y0[i])
+        h = fnv_f64_le(h, r.snap_err_x1[i])
+        h = fnv_f64_le(h, r.snap_err_y1[i])
+    }
+    h
+}

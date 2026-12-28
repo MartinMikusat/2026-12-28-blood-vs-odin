@@ -1,0 +1,367 @@
+namespace blood_slice
+
+// Parallel layer-chunked M2 simplify (uses `std.tasks.par_for_chunks_mut` and
+// existing `m2_simplify_all` untouched). 100.000% 0-ULP bit-exact.
+
+struct SimpParChunk {
+    pub lo_l: u64,
+    pub hi_l: u64,
+    pub p_base: u64,
+    pub p_cnt: u64,
+    pub rc: i32,
+    pub sctx: SimpCtx,
+    pub l_to_g: Vec<u32>,
+}
+
+fn SimpParChunk.new(lo_l: u64, hi_l: u64) -> SimpParChunk {
+    SimpParChunk {
+        lo_l: lo_l, hi_l: hi_l, p_base: 0u64, p_cnt: 0u64,
+        rc: 0i32, sctx: SimpCtx.new(), l_to_g: Vec.new<u32>(),
+    }
+}
+
+// Sets an empty `v` to `n` copies of `val` using 256-element bulk appends.
+fn sp_fill_u32(mut v: Vec<u32>, n: u64, val: u32) {
+    v.reserve(n + 256u64)
+    let blk = Vec.new<u32>()
+    blk.reserve(256u64)
+    for _ in 0u64..256u64 { blk.push(val) }
+    while v.len() < n { v.append_copy(blk) }
+    v.truncate(n)
+}
+
+@overflow(wrap)
+fn sp_run_chunk(
+    lpo: [u32], lpc: [u32],
+    vx: [i64], vy: [i64], vdeg: [u32],
+    pk: [u8], pvo: [u32], pvc: [u32], pso: [u32], psc: [u32],
+    palo: [u64], pahi: [i64], pw: [i8],
+    pvidx: [u32], psidx: [u32],
+    algo: i32, tol_um: f64,
+    mut ch: SimpParChunk,
+) {
+    if ch.lo_l >= ch.hi_l { return }
+    let p_base = lpo[ch.lo_l].to_u64()
+    let p_last = ch.hi_l - 1u64
+    let p_end = lpo[p_last].to_u64() + lpc[p_last].to_u64()
+    ch.p_base = p_base
+    ch.p_cnt = p_end - p_base
+
+    let min_v: u32 = 0xffff_ffffu32
+    let max_v: u32 = 0u32
+    let tot_v_refs: u64 = 0u64
+    let tot_s_refs: u64 = 0u64
+    for p in p_base..p_end {
+        let vo = pvo[p].to_u64()
+        let vc = pvc[p].to_u64()
+        tot_v_refs = tot_v_refs + vc
+        tot_s_refs = tot_s_refs + psc[p].to_u64()
+        for k in 0u64..vc {
+            let gv = pvidx[vo + k]
+            if gv < min_v { min_v = gv }
+            if gv > max_v { max_v = gv }
+        }
+    }
+    if tot_v_refs == 0u64 { ch.rc = 0i32; return }
+
+    let span = (max_v - min_v).to_u64() + 1u64
+    let g2l = Vec.new<u32>()
+    sp_fill_u32(mut g2l, span, 0xffff_ffffu32)
+    let g2l_mut: [u32] = std.Vec.view_of_mut(mut g2l)
+
+    let ctx = ch.sctx
+    ctx.algorithm = algo
+    ctx.tol_sq = tol_um * tol_um
+    ctx.max_area_um2 = tol_um * tol_um * 4.0
+    ctx.max_chord_sq = tol_um * tol_um
+
+    let n_cl = ch.hi_l - ch.lo_l
+    let n_cp = p_end - p_base
+    ctx.layer_path_offset.reserve(n_cl); ctx.layer_path_count.reserve(n_cl)
+    ch.l_to_g.reserve(tot_v_refs)
+    ctx.vert_x.reserve(tot_v_refs); ctx.vert_y.reserve(tot_v_refs); ctx.vert_degree.reserve(tot_v_refs)
+    ctx.path_kind.reserve(n_cp); ctx.path_v_offset.reserve(n_cp); ctx.path_v_count.reserve(n_cp)
+    ctx.path_s_offset.reserve(n_cp); ctx.path_s_count.reserve(n_cp)
+    ctx.in_path_area_lo.reserve(n_cp); ctx.in_path_area_hi.reserve(n_cp); ctx.in_path_winding.reserve(n_cp)
+
+    let max_loop_v: u64 = 16u64
+    let max_layer_p: u64 = 1u64
+    let max_layer_e: u64 = 1u64
+    for li in ch.lo_l..ch.hi_l {
+        let lp_off = lpo[li].to_u64() - p_base
+        let lp_cnt = lpc[li]
+        ctx.layer_path_offset.push(lp_off.to_u32())
+        ctx.layer_path_count.push(lp_cnt)
+        let pc = lp_cnt.to_u64()
+        if pc > max_layer_p { max_layer_p = pc }
+        let le: u64 = 0u64
+        for k in 0u64..pc {
+            let gp = lpo[li].to_u64() + k
+            let vc = pvc[gp].to_u64()
+            if vc > max_loop_v { max_loop_v = vc }
+            if pk[gp] == 1u8 { le = le + vc }
+        }
+        if le > max_layer_e { max_layer_e = le }
+    }
+
+    sp_fill_u32(mut ctx.in_path_vidx, tot_v_refs, 0u32)
+    sp_fill_u32(mut ctx.in_path_sidx, tot_s_refs, 0u32)
+    let l_vidx: [u32] = std.Vec.view_of_mut(mut ctx.in_path_vidx)
+    let l_sidx: [u32] = std.Vec.view_of_mut(mut ctx.in_path_sidx)
+    let vi_w: u64 = 0u64
+    let si_w: u64 = 0u64
+    let n_lv: u32 = 0u32
+    for p in p_base..p_end {
+        let vo = pvo[p].to_u64()
+        let vc = pvc[p].to_u64()
+        let lvo = vi_w.to_u32()
+        for k in 0u64..vc {
+            let gv = pvidx[vo + k]
+            let gi = (gv - min_v).to_u64()
+            let lv = g2l_mut[gi]
+            if lv == 0xffff_ffffu32 {
+                lv = n_lv
+                n_lv = n_lv + 1u32
+                g2l_mut[gi] = lv
+                ch.l_to_g.push(gv)
+                let gvi = gv.to_u64()
+                ctx.vert_x.push(vx[gvi])
+                ctx.vert_y.push(vy[gvi])
+                ctx.vert_degree.push(vdeg[gvi])
+            }
+            l_vidx[vi_w + k] = lv
+        }
+        vi_w = vi_w + vc
+        let so = pso[p].to_u64()
+        let sc = psc[p].to_u64()
+        let lso = si_w.to_u32()
+        for kk in 0u64..sc { l_sidx[si_w + kk] = psidx[so + kk] }
+        si_w = si_w + sc
+        ctx.path_kind.push(pk[p])
+        ctx.path_v_offset.push(lvo)
+        ctx.path_v_count.push(vc.to_u32())
+        ctx.path_s_offset.push(lso)
+        ctx.path_s_count.push(sc.to_u32())
+        ctx.in_path_area_lo.push(palo[p])
+        ctx.in_path_area_hi.push(pahi[p])
+        ctx.in_path_winding.push(pw[p])
+    }
+
+    let n_l = ch.hi_l - ch.lo_l
+    let n_v = ctx.vert_x.len()
+    let n_p = ch.p_cnt
+    let n_vi = ctx.in_path_vidx.len()
+    let n_si = ctx.in_path_sidx.len()
+    let vidx_cap = if n_vi > 0u64 { n_vi } else { 1u64 }
+    let sidx_cap = if n_si > 0u64 { n_si } else { 1u64 }
+    ctx.out_path_v_offset.reserve(n_p); ctx.out_path_v_count.reserve(n_p)
+    ctx.out_path_s_offset.reserve(n_p); ctx.out_path_s_count.reserve(n_p)
+    ctx.out_path_area_lo.reserve(n_p); ctx.out_path_area_hi.reserve(n_p); ctx.out_path_winding.reserve(n_p)
+    ctx.out_vidx.reserve(vidx_cap); ctx.out_layer_verts.reserve(vidx_cap); ctx.out_sidx.reserve(sidx_cap)
+    ctx.out_layer_v_start.reserve(n_l); ctx.out_layer_v_count.reserve(n_l)
+    ctx.out_layer_vidx_start.reserve(n_l); ctx.out_layer_vidx_count.reserve(n_l)
+    ctx.out_layer_sidx_start.reserve(n_l); ctx.out_layer_sidx_count.reserve(n_l)
+    ctx.out_layer_rolled_back.reserve(n_l)
+    ctx.pts_x.reserve(max_loop_v); ctx.pts_y.reserve(max_loop_v); ctx.keep.reserve(max_loop_v)
+    ctx.stack_lo.reserve(max_loop_v); ctx.stack_hi.reserve(max_loop_v)
+    ctx.link_prev.reserve(max_loop_v); ctx.link_next.reserve(max_loop_v); ctx.link_pos.reserve(max_loop_v)
+    ctx.heap_area.reserve(max_loop_v); ctx.heap_idx.reserve(max_loop_v)
+    ctx.v_seen.reserve(n_v); ctx.v_remap.reserve(n_v)
+    ctx.orig_min_x.reserve(max_layer_p); ctx.orig_min_y.reserve(max_layer_p)
+    ctx.orig_max_x.reserve(max_layer_p); ctx.orig_max_y.reserve(max_layer_p)
+    ctx.prop_min_x.reserve(max_layer_p); ctx.prop_min_y.reserve(max_layer_p)
+    ctx.prop_max_x.reserve(max_layer_p); ctx.prop_max_y.reserve(max_layer_p)
+    ctx.sort_idx.reserve(max_layer_p)
+    ctx.edge_min_x.reserve(max_layer_e); ctx.edge_max_x.reserve(max_layer_e)
+    ctx.edge_min_y.reserve(max_layer_e); ctx.edge_max_y.reserve(max_layer_e)
+    ctx.edge_ax.reserve(max_layer_e); ctx.edge_ay.reserve(max_layer_e)
+    ctx.edge_bx.reserve(max_layer_e); ctx.edge_by.reserve(max_layer_e)
+    ctx.edge_path.reserve(max_layer_e); ctx.edge_local.reserve(max_layer_e)
+    ctx.edge_mod.reserve(max_layer_e); ctx.edge_order.reserve(max_layer_e)
+    // `m2_simplify_all` only needs these outputs to have the right length: it writes every
+    // entry before reading it. Size them by bulk copy of same-length inputs, not push loops.
+    ctx.out_path_v_offset.append_copy(ctx.path_v_offset); ctx.out_path_v_count.append_copy(ctx.path_v_count)
+    ctx.out_path_s_offset.append_copy(ctx.path_s_offset); ctx.out_path_s_count.append_copy(ctx.path_s_count)
+    ctx.out_path_area_lo.append_copy(ctx.in_path_area_lo); ctx.out_path_area_hi.append_copy(ctx.in_path_area_hi)
+    ctx.out_path_winding.append_copy(ctx.in_path_winding)
+    ctx.out_vidx.append_copy(ctx.in_path_vidx); ctx.out_layer_verts.append_copy(ctx.in_path_vidx)
+    ctx.out_sidx.append_copy(ctx.in_path_sidx)
+    if n_si == 0u64 { ctx.out_sidx.push(0u32) }
+    for _ in 0u64..n_l {
+        ctx.out_layer_v_start.push(0u32); ctx.out_layer_v_count.push(0u32)
+        ctx.out_layer_vidx_start.push(0u32); ctx.out_layer_vidx_count.push(0u32)
+        ctx.out_layer_sidx_start.push(0u32); ctx.out_layer_sidx_count.push(0u32)
+        ctx.out_layer_rolled_back.push(0u8)
+    }
+    for _ in 0u64..max_loop_v {
+        ctx.pts_x.push(0.0); ctx.pts_y.push(0.0); ctx.keep.push(0u8)
+        ctx.stack_lo.push(0u64); ctx.stack_hi.push(0u64)
+        ctx.link_prev.push(0i32); ctx.link_next.push(0i32); ctx.link_pos.push(0i32)
+        ctx.heap_area.push(0.0); ctx.heap_idx.push(0i32)
+    }
+    // v_seen is zeroed by `m2_simplify_all`; v_remap is only read after its stamped write.
+    ctx.v_seen.append_copy(ch.l_to_g); ctx.v_remap.append_copy(ch.l_to_g)
+    for _ in 0u64..max_layer_p {
+        ctx.orig_min_x.push(0i64); ctx.orig_min_y.push(0i64); ctx.orig_max_x.push(0i64); ctx.orig_max_y.push(0i64)
+        ctx.prop_min_x.push(0i64); ctx.prop_min_y.push(0i64); ctx.prop_max_x.push(0i64); ctx.prop_max_y.push(0i64)
+        ctx.sort_idx.push(0u32)
+    }
+    for _ in 0u64..max_layer_e {
+        ctx.edge_min_x.push(0i64); ctx.edge_max_x.push(0i64); ctx.edge_min_y.push(0i64); ctx.edge_max_y.push(0i64)
+        ctx.edge_ax.push(0i64); ctx.edge_ay.push(0i64); ctx.edge_bx.push(0i64); ctx.edge_by.push(0i64)
+        ctx.edge_path.push(0u32); ctx.edge_local.push(0u32); ctx.edge_mod.push(0u8); ctx.edge_order.push(0u32)
+    }
+    ch.rc = m2_simplify_all(mut ctx)
+    ch.sctx = ctx
+}
+
+@overflow(wrap)
+pub fn m2_simplify_all_par(
+    lpo: [u32], lpc: [u32],
+    vx: [i64], vy: [i64], vdeg: [u32],
+    pk: [u8], pvo: [u32], pvc: [u32], pso: [u32], psc: [u32],
+    palo: [u64], pahi: [i64], pw: [i8],
+    pvidx: [u32], psidx: [u32],
+    algo: i32, tol_um: f64, threads: u64,
+) -> (i32, SimpCtx) needs { std.tasks.Tasks } {
+    let n_layers = lpo.len()
+    let n_paths = pk.len()
+    let n_chunks = threads * 4u64
+    if n_chunks > n_layers { n_chunks = n_layers }
+    let chunks = Vec.new<SimpParChunk>()
+    for ci in 0u64..n_chunks {
+        let lo_l = (ci * n_layers) / n_chunks
+        let hi_l = ((ci + 1u64) * n_layers) / n_chunks
+        chunks.push(SimpParChunk.new(lo_l, hi_l))
+    }
+
+    let lpo_ro: [u32] = lpo; let lpc_ro: [u32] = lpc
+    let vx_ro: [i64] = vx; let vy_ro: [i64] = vy; let vd_ro: [u32] = vdeg
+    let pk_ro: [u8] = pk; let pvo_ro: [u32] = pvo; let pvc_ro: [u32] = pvc
+    let pso_ro: [u32] = pso; let psc_ro: [u32] = psc
+    let palo_ro: [u64] = palo; let pahi_ro: [i64] = pahi; let pw_ro: [i8] = pw
+    let pvi_ro: [u32] = pvidx; let psi_ro: [u32] = psidx
+    let chunks_v: [SimpParChunk] = std.Vec.view_of_mut(mut chunks)
+    std.tasks.par_for_chunks_mut(mut chunks_v, 1u64, |_idx, mut sub| {
+        if sub.len() == 0u64 { return }
+        sp_run_chunk(lpo_ro, lpc_ro, vx_ro, vy_ro, vd_ro, pk_ro, pvo_ro, pvc_ro, pso_ro, psc_ro, palo_ro, pahi_ro, pw_ro, pvi_ro, psi_ro, algo, tol_um, mut sub[0])
+    })
+
+    let out = SimpCtx.new()
+    for ci in 0u64..n_chunks {
+        if chunks[ci].rc != 0i32 { return (chunks[ci].rc, out) }
+    }
+
+    let total_v: u64 = 0u64
+    let total_vi: u64 = 0u64
+    let total_si: u64 = 0u64
+    let total_simp: u64 = 0u64
+    let total_rb: u64 = 0u64
+    let slack_v: u64 = 0u64
+    let slack_s: u64 = 0u64
+    for ci in 0u64..n_chunks {
+        total_v = total_v + chunks[ci].sctx.out_total_verts
+        total_vi = total_vi + chunks[ci].sctx.out_total_vidx
+        total_si = total_si + chunks[ci].sctx.out_total_sidx
+        total_simp = total_simp + chunks[ci].sctx.out_simplified_paths
+        total_rb = total_rb + chunks[ci].sctx.out_rolled_back_layers
+        let lv_len = chunks[ci].sctx.out_layer_verts.len()
+        let vi_len = chunks[ci].sctx.out_vidx.len()
+        let si_len = chunks[ci].sctx.out_sidx.len()
+        if lv_len > slack_v { slack_v = lv_len }
+        if vi_len > slack_v { slack_v = vi_len }
+        if si_len > slack_s { slack_s = si_len }
+    }
+
+    out.out_path_v_offset.reserve(n_paths); out.out_path_v_count.reserve(n_paths)
+    out.out_path_s_offset.reserve(n_paths); out.out_path_s_count.reserve(n_paths)
+    out.out_path_area_lo.reserve(n_paths); out.out_path_area_hi.reserve(n_paths)
+    out.out_path_winding.reserve(n_paths)
+    // Slack covers the unused chunk tail that each bulk append briefly carries.
+    out.out_vidx.reserve(total_vi + slack_v); out.out_sidx.reserve(total_si + slack_s)
+    out.out_layer_verts.reserve(total_v + slack_v)
+    out.out_layer_v_start.reserve(n_layers); out.out_layer_v_count.reserve(n_layers)
+    out.out_layer_vidx_start.reserve(n_layers); out.out_layer_vidx_count.reserve(n_layers)
+    out.out_layer_sidx_start.reserve(n_layers); out.out_layer_sidx_count.reserve(n_layers)
+    out.out_layer_rolled_back.reserve(n_layers)
+
+    let v_base: u64 = 0u64
+    let vi_base: u64 = 0u64
+    let si_base: u64 = 0u64
+    for ci in 0u64..n_chunks {
+        let ch = chunks[ci]
+        let sc = ch.sctx
+        let vb32 = v_base.to_u32()
+        let vib32 = vi_base.to_u32()
+        let sib32 = si_base.to_u32()
+        if ch.l_to_g.len() == 0u64 {
+            for _ in ch.lo_l..ch.hi_l {
+                out.out_layer_v_start.push(vb32); out.out_layer_v_count.push(0u32)
+                out.out_layer_vidx_start.push(vib32); out.out_layer_vidx_count.push(0u32)
+                out.out_layer_sidx_start.push(sib32); out.out_layer_sidx_count.push(0u32)
+                out.out_layer_rolled_back.push(0u8)
+            }
+            continue
+        }
+        let l2g: [u32] = ch.l_to_g.view_of()
+        let opvo: [u32] = sc.out_path_v_offset.view_of()
+        let opso: [u32] = sc.out_path_s_offset.view_of()
+        let opvc: [u32] = sc.out_path_v_count.view_of()
+        let opsc: [u32] = sc.out_path_s_count.view_of()
+        let opal: [u64] = sc.out_path_area_lo.view_of()
+        let opah: [i64] = sc.out_path_area_hi.view_of()
+        let opw: [i8] = sc.out_path_winding.view_of()
+        let pc = ch.p_cnt
+        for k in 0u64..pc {
+            out.out_path_v_offset.push(opvo[k] + vib32)
+            out.out_path_s_offset.push(opso[k] + sib32)
+        }
+        out.out_path_v_count.append_copy(sc.out_path_v_count)
+        out.out_path_s_count.append_copy(sc.out_path_s_count)
+        out.out_path_area_lo.append_copy(sc.out_path_area_lo)
+        out.out_path_area_hi.append_copy(sc.out_path_area_hi)
+        out.out_path_winding.append_copy(sc.out_path_winding)
+        let olv_s: [u32] = sc.out_layer_v_start.view_of()
+        let olvi_s: [u32] = sc.out_layer_vidx_start.view_of()
+        let olsi_s: [u32] = sc.out_layer_sidx_start.view_of()
+        let olv_c: [u32] = sc.out_layer_v_count.view_of()
+        let olvi_c: [u32] = sc.out_layer_vidx_count.view_of()
+        let olsi_c: [u32] = sc.out_layer_sidx_count.view_of()
+        let olrb: [u8] = sc.out_layer_rolled_back.view_of()
+        let ln = ch.hi_l - ch.lo_l
+        for k in 0u64..ln {
+            out.out_layer_v_start.push(olv_s[k] + vb32)
+            out.out_layer_vidx_start.push(olvi_s[k] + vib32)
+            out.out_layer_sidx_start.push(olsi_s[k] + sib32)
+        }
+        out.out_layer_v_count.append_copy(sc.out_layer_v_count)
+        out.out_layer_vidx_count.append_copy(sc.out_layer_vidx_count)
+        out.out_layer_sidx_count.append_copy(sc.out_layer_sidx_count)
+        out.out_layer_rolled_back.append_copy(sc.out_layer_rolled_back)
+        // Bulk-append the whole chunk buffers, drop their unused tails, rebase in place.
+        let v_end = v_base + sc.out_total_verts
+        let vi_end = vi_base + sc.out_total_vidx
+        let si_end = si_base + sc.out_total_sidx
+        out.out_layer_verts.append_copy(sc.out_layer_verts)
+        out.out_layer_verts.truncate(v_end)
+        let dlv: [u32] = std.Vec.view_of_mut(mut out.out_layer_verts)
+        for d in v_base..v_end { dlv[d] = l2g[dlv[d].to_u64()] }
+        out.out_vidx.append_copy(sc.out_vidx)
+        out.out_vidx.truncate(vi_end)
+        if vb32 != 0u32 {
+            let dvi: [u32] = std.Vec.view_of_mut(mut out.out_vidx)
+            for d in vi_base..vi_end { dvi[d] = dvi[d] + vb32 }
+        }
+        out.out_sidx.append_copy(sc.out_sidx)
+        out.out_sidx.truncate(si_end)
+        v_base = v_end
+        vi_base = vi_end
+        si_base = si_end
+    }
+    out.out_total_verts = total_v
+    out.out_total_vidx = total_vi
+    out.out_total_sidx = total_si
+    out.out_simplified_paths = total_simp
+    out.out_rolled_back_layers = total_rb
+    (0i32, out)
+}

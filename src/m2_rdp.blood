@@ -1,0 +1,128 @@
+namespace blood_slice
+
+fn rdp_chain_mark(
+    xs: [f64], ys: [f64],
+    mut keep: Vec<u8>,
+    mut stack_lo: Vec<u64>,
+    mut stack_hi: Vec<u64>,
+    first: u64, last: u64, n: u64, tol_sq: f64,
+) {
+    if last <= first + 1u64 { return }
+    stack_lo[0] = first
+    stack_hi[0] = last
+    let pending: u64 = 1u64
+    while pending > 0u64 {
+        pending = pending - 1u64
+        let r_lo = stack_lo[pending]
+        let r_hi = stack_hi[pending]
+        if r_hi <= r_lo + 1u64 { continue }
+        let ax = xs[r_lo]
+        let ay = ys[r_lo]
+        let b_idx = if r_hi == n { 0u64 } else { r_hi }
+        let bx = xs[b_idx]
+        let by = ys[b_idx]
+        let dx = bx - ax
+        let dy = by - ay
+        let len_sq = dx * dx + dy * dy
+        let threshold = if len_sq > 1e-12 { tol_sq * len_sq } else { tol_sq }
+        let best_pos = n
+        let best_scaled = -1.0
+        if len_sq > 1e-12 {
+            for k in (r_lo + 1u64)..r_hi {
+                let apx = xs[k] - ax
+                let apy = ys[k] - ay
+                let dot = apx * dx + apy * dy
+                let scaled = if dot <= 0.0 {
+                    (apx * apx + apy * apy) * len_sq
+                } else if dot >= len_sq {
+                    let bpx = xs[k] - bx
+                    let bpy = ys[k] - by
+                    (bpx * bpx + bpy * bpy) * len_sq
+                } else {
+                    let cross = apx * dy - apy * dx
+                    cross * cross
+                }
+                if scaled > best_scaled {
+                    best_scaled = scaled
+                    best_pos = k
+                }
+            }
+        } else {
+            for k in (r_lo + 1u64)..r_hi {
+                let ex = xs[k] - ax
+                let ey = ys[k] - ay
+                let d = ex * ex + ey * ey
+                if d > best_scaled {
+                    best_scaled = d
+                    best_pos = k
+                }
+            }
+        }
+        if best_pos < n && best_scaled > threshold {
+            keep[best_pos] = 1u8
+            if best_pos > r_lo + 1u64 {
+                stack_lo[pending] = r_lo
+                stack_hi[pending] = best_pos
+                pending = pending + 1u64
+            }
+            if r_hi > best_pos + 1u64 {
+                stack_lo[pending] = best_pos
+                stack_hi[pending] = r_hi
+                pending = pending + 1u64
+            }
+        }
+    }
+}
+
+pub fn m2_rdp_simplify_ring(
+    xs: [f64], ys: [f64], tol_sq: f64,
+    mut keep: Vec<u8>,
+    mut stack_lo: Vec<u64>,
+    mut stack_hi: Vec<u64>,
+) -> i64 {
+    let n = xs.len()
+    if ys.len() != n { return -1i64 }
+    if tol_sq < 0.0 || std.f64.is_nan(tol_sq) { return -2i64 }
+    keep.clear()
+    stack_lo.clear()
+    stack_hi.clear()
+    for _ in 0u64..n {
+        keep.push(0u8)
+        stack_lo.push(0u64)
+        stack_hi.push(0u64)
+    }
+    if n <= 4u64 {
+        for k in 0u64..n { keep[k] = 1u8 }
+        return n.to_i64()
+    }
+    let far_idx: u64 = 1u64
+    let far_d2: f64 = -1.0
+    for k in 1u64..n {
+        let dx = xs[k] - xs[0]
+        let dy = ys[k] - ys[0]
+        let d2 = dx * dx + dy * dy
+        if d2 > far_d2 {
+            far_d2 = d2
+            far_idx = k
+        }
+    }
+    keep[0] = 1u8
+    keep[far_idx] = 1u8
+    rdp_chain_mark(xs, ys, mut keep, mut stack_lo, mut stack_hi, 0u64, far_idx, n, tol_sq)
+    rdp_chain_mark(xs, ys, mut keep, mut stack_lo, mut stack_hi, far_idx, n, n, tol_sq)
+    let kept: i64 = 0i64
+    for k in 0u64..n {
+        if keep[k] != 0u8 { kept = kept + 1i64 }
+    }
+    kept
+}
+
+test "m2_rdp basics" {
+    let xs: [f64; 8] = [0.0, 5.0, 10.0, 10.0, 10.0, 5.0, 0.0, 0.0]
+    let ys: [f64; 8] = [0.0, 0.01, 0.0, 5.0, 10.0, 9.99, 10.0, 5.0]
+    let keep = Vec.new<u8>()
+    let sl = Vec.new<u64>()
+    let sh = Vec.new<u64>()
+    assert m2_rdp_simplify_ring(xs, ys, 1.0, mut keep, mut sl, mut sh) == 4i64
+    assert m2_rdp_simplify_ring(xs, ys, -1.0, mut keep, mut sl, mut sh) == -2i64
+}

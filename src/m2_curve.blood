@@ -1,0 +1,425 @@
+namespace blood_slice
+
+pub struct CurveResult {
+    pub layer_z: Vec<i64>,
+    pub print_z: Vec<i64>,
+    pub min_z: i64,
+    pub max_z: i64,
+}
+
+pub fn CurveResult.new() -> CurveResult {
+    CurveResult {
+        layer_z: Vec.new<i64>(),
+        print_z: Vec.new<i64>(),
+        min_z: 0i64,
+        max_z: 0i64,
+    }
+}
+
+struct CurveCtx {
+    min_h: i64,
+    max_h: i64,
+    first_h: i64,
+    total_h: i64,
+    quality_detail: f64,
+    smooth_passes: i32,
+    smooth_radius: i64,
+    pt_z: Vec<i64>,
+    pt_h: Vec<i64>,
+}
+
+@overflow(wrap)
+fn c_i128_to_f64(a: I128) -> f64 {
+    return a.hi.to_f64() * 18446744073709551616.0 + a.lo.to_f64()
+}
+
+@overflow(wrap)
+fn c_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+@overflow(wrap)
+fn c_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+// Bit-exact port of v0 c_pow_unit_f64 (Cody-Waite ln/exp, avoids libm pow).
+@overflow(wrap)
+fn c_pow_unit_f64(s: f64, p: f64) -> f64 {
+    if s <= 0.0 { return 0.0 }
+    if s >= 1.0 { return 1.0 }
+    if p == 1.0 { return s }
+    if p == 2.0 { return s * s }
+    if p == 0.5 { return std.f64.sqrt(s) }
+    if p == 0.25 { return std.f64.sqrt(std.f64.sqrt(s)) }
+    if p == 4.0 {
+        let s2 = s * s
+        return s2 * s2
+    }
+    let x = s
+    let bits = std.f64.to_bits(x)
+    let exp_bits = (bits >> 52u64) & 0x7ffu64
+    let e = 0i64
+    if exp_bits == 0u64 {
+        x = x * 18014398509481984.0
+        e = -54i64
+        bits = std.f64.to_bits(x)
+        exp_bits = (bits >> 52u64) & 0x7ffu64
+    }
+    e = e + exp_bits.to_i64() - 1023i64
+    let m_bits = (bits & 0x000fffffffffffffu64) | 0x3ff0000000000000u64
+    let m = std.f64.from_bits(m_bits)
+    if m > 1.4142135623730951 {
+        m = m * 0.5
+        e = e + 1i64
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    let lpoly = 0.043478260869565216
+    lpoly = lpoly * t2 + 0.047619047619047616
+    lpoly = lpoly * t2 + 0.05263157894736842
+    lpoly = lpoly * t2 + 0.058823529411764705
+    lpoly = lpoly * t2 + 0.06666666666666667
+    lpoly = lpoly * t2 + 0.07692307692307693
+    lpoly = lpoly * t2 + 0.09090909090909091
+    lpoly = lpoly * t2 + 0.1111111111111111
+    lpoly = lpoly * t2 + 0.14285714285714285
+    lpoly = lpoly * t2 + 0.2
+    lpoly = lpoly * t2 + 0.3333333333333333
+    lpoly = lpoly * t2 + 1.0
+    let ln_m = 2.0 * t * lpoly
+    let ln2_hi = 0.6931471803691238
+    let ln2_lo = 1.9082149292705877e-10
+    let ef = e.to_f64()
+    let ln_s = ef * ln2_hi + (ef * ln2_lo + ln_m)
+    let y = p * ln_s
+    let inv_ln2 = 1.4426950408889634
+    let kf = std.f64.round(y * inv_ln2)
+    let k = kf.to_i64()
+    if k < -1074i64 { return 0.0 }
+    if k > 0i64 { return 1.0 }
+    let r = (y - kf * ln2_hi) - kf * ln2_lo
+    let epoly = 2.08767569878681e-9
+    epoly = epoly * r + 2.505210838544172e-8
+    epoly = epoly * r + 2.7557319223985893e-7
+    epoly = epoly * r + 2.755731922398589e-6
+    epoly = epoly * r + 2.48015873015873e-5
+    epoly = epoly * r + 1.984126984126984e-4
+    epoly = epoly * r + 0.001388888888888889
+    epoly = epoly * r + 0.008333333333333333
+    epoly = epoly * r + 0.041666666666666664
+    epoly = epoly * r + 0.16666666666666666
+    epoly = epoly * r + 0.5
+    epoly = epoly * r + 1.0
+    epoly = epoly * r + 1.0
+    if k < -1022i64 {
+        let scale_bits = (k + 54i64 + 1023i64).to_u64() << 52u64
+        let scaled = epoly * std.f64.from_bits(scale_bits)
+        return scaled * std.f64.from_bits(0x3c90000000000000u64)
+    }
+    let pow2_bits = (k + 1023i64).to_u64() << 52u64
+    let out = epoly * std.f64.from_bits(pow2_bits)
+    return c_clamp_f64(out, 0.0, 1.0)
+}
+
+@overflow(wrap)
+fn c_lower_bound(pt_z: Vec<i64>, z_um: i64) -> u64 {
+    let lo = 0u64
+    let hi = pt_z.len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        if pt_z[mid] < z_um {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+@overflow(wrap)
+fn c_set_point(mut ctx: CurveCtx, z_um: i64, height_um: i64) -> bool {
+    let h = c_clamp_i64(height_um, ctx.min_h, ctx.max_h)
+    let i = c_lower_bound(ctx.pt_z, z_um)
+    let n = ctx.pt_z.len()
+    if i < n && ctx.pt_z[i] == z_um {
+        ctx.pt_h[i] = h
+        return true
+    }
+    ctx.pt_z.push(z_um)
+    ctx.pt_h.push(h)
+    let j = n
+    while j > i {
+        let vz = ctx.pt_z[j - 1u64]
+        let vh = ctx.pt_h[j - 1u64]
+        ctx.pt_z[j] = vz
+        ctx.pt_h[j] = vh
+        j = j - 1u64
+    }
+    ctx.pt_z[i] = z_um
+    ctx.pt_h[i] = h
+    return true
+}
+
+@overflow(wrap)
+fn c_eval(ctx: CurveCtx, z_um: i64) -> i64 {
+    let n = ctx.pt_z.len()
+    let lo = ctx.min_h
+    let hi = ctx.max_h
+    if n == 0u64 {
+        return c_clamp_i64(ctx.first_h, lo, hi)
+    }
+    if z_um <= ctx.pt_z[0] {
+        return c_clamp_i64(ctx.pt_h[0], lo, hi)
+    }
+    if z_um >= ctx.pt_z[n - 1u64] {
+        return c_clamp_i64(ctx.pt_h[n - 1u64], lo, hi)
+    }
+    let i = c_lower_bound(ctx.pt_z, z_um)
+    let a_z = ctx.pt_z[i - 1u64]
+    let b_z = ctx.pt_z[i]
+    let a_h = ctx.pt_h[i - 1u64]
+    let b_h = ctx.pt_h[i]
+    let span128 = i128_sub(i128_from_i64(b_z), i128_from_i64(a_z))
+    let span = c_i128_to_f64(span128)
+    if span <= 0.0 {
+        return c_clamp_i64(b_h, lo, hi)
+    }
+    let diff128 = i128_sub(i128_from_i64(z_um), i128_from_i64(a_z))
+    let t = c_i128_to_f64(diff128) / span
+    let s = t * t * (3.0 - 2.0 * t)
+    let h = a_h.to_f64() + (b_h.to_f64() - a_h.to_f64()) * s
+    return c_clamp_i64(std.f64.round(h).to_i64(), lo, hi)
+}
+
+@overflow(wrap)
+fn c_smooth(mut ctx: CurveCtx, passes: i32, radius_um: i64) -> i32 {
+    let n = ctx.pt_h.len()
+    if n < 3u64 || passes <= 0i32 {
+        return 0i32
+    }
+    let pass_count = if passes > 64i32 { 64i32 } else { passes }
+    let radius = if radius_um < 1i64 { 1i64 } else { radius_um }
+    let rad128 = i128_from_i64(radius)
+    let zero128 = i128_from_i64(0i64)
+    let lo = ctx.min_h
+    let hi = ctx.max_h
+    let tmp = Vec.with_capacity<i64>(n)
+    let pc = pass_count.to_u64()
+    for _ in 0u64..pc {
+        tmp.clear()
+        for i in 0u64..n {
+            let c = ctx.pt_h[i].to_f64()
+            let sum: f64 = c
+            let weight: f64 = 1.0
+            let zi = ctx.pt_z[i]
+            if i > 0u64 {
+                let gap0 = i128_sub(i128_from_i64(zi), i128_from_i64(ctx.pt_z[i - 1u64]))
+                let gap = if i128_cmp(gap0, zero128) < 0i8 { i128_sub(zero128, gap0) } else { gap0 }
+                if i128_cmp(gap, rad128) <= 0i8 {
+                    sum = sum + 0.5 * ctx.pt_h[i - 1u64].to_f64()
+                    weight = weight + 0.5
+                }
+            }
+            if i + 1u64 < n {
+                let gap0 = i128_sub(i128_from_i64(ctx.pt_z[i + 1u64]), i128_from_i64(zi))
+                let gap = if i128_cmp(gap0, zero128) < 0i8 { i128_sub(zero128, gap0) } else { gap0 }
+                if i128_cmp(gap, rad128) <= 0i8 {
+                    sum = sum + 0.5 * ctx.pt_h[i + 1u64].to_f64()
+                    weight = weight + 0.5
+                }
+            }
+            tmp.push(c_clamp_i64(std.f64.round(sum / weight).to_i64(), lo, hi))
+        }
+        for i in 0u64..n {
+            ctx.pt_h[i] = tmp[i]
+        }
+    }
+    return 0i32
+}
+
+@overflow(wrap)
+fn c_from_slopes(mut ctx: CurveCtx, slope_z: [i64], slope_sin: [f64]) -> i32 {
+    let limit: i64 = 1000000000000i64
+    let lo = c_clamp_i64(ctx.min_h, 1i64, limit)
+    let hi = c_clamp_i64(ctx.max_h, lo, limit)
+    ctx.min_h = lo
+    ctx.max_h = hi
+    ctx.first_h = c_clamp_i64(ctx.first_h, 1i64, limit)
+    ctx.total_h = c_clamp_i64(ctx.total_h, 0i64, limit)
+    ctx.pt_z.clear()
+    ctx.pt_h.clear()
+
+    let q0 = ctx.quality_detail
+    let q = if std.f64.is_nan(q0) || std.f64.is_infinite(q0) { 0.5 } else { q0 }
+    let p = c_clamp_f64(2.0 * q, 0.25, 4.0)
+    let lo_f = lo.to_f64()
+    let hi_f = hi.to_f64()
+    let z_len = slope_z.len()
+    let sin_len = slope_sin.len()
+    let count = if sin_len < z_len { sin_len } else { z_len }
+    for i in 0u64..count {
+        let s0 = std.f64.abs(slope_sin[i])
+        let s = if std.f64.is_nan(s0) { 0.0 } else { s0 }
+        let sc = c_clamp_f64(s, 0.0, 1.0)
+        let t = c_pow_unit_f64(sc, p)
+        let h = std.f64.round(lo_f + t * (hi_f - lo_f)).to_i64()
+        let z_um = slope_z[i]
+        let ok = c_set_point(mut ctx, z_um, h)
+        if !ok {
+            return 4i32
+        }
+    }
+    let passes = ctx.smooth_passes
+    let radius = ctx.smooth_radius
+    let sm_rc = c_smooth(mut ctx, passes, radius)
+    if sm_rc != 0i32 {
+        return 4i32
+    }
+    return 0i32
+}
+
+@overflow(wrap)
+fn c_build_schedule(mut ctx: CurveCtx, max_layer_count: u32, minimum_z: i64, maximum_z: i64, mut out: CurveResult) -> i32 {
+    let limit: i64 = 1000000000000i64
+    let lo = ctx.min_h
+    let hi = ctx.max_h
+    let total = ctx.total_h
+    let first = ctx.first_h
+    let maximum_z_128 = if maximum_z == 0i64 {
+        i128_add(i128_from_i64(minimum_z), i128_from_i64(total))
+    } else {
+        i128_from_i64(maximum_z)
+    }
+    let min_z_128 = i128_from_i64(minimum_z)
+    let limit_128 = i128_from_i64(limit)
+    if minimum_z < -limit || i128_cmp(maximum_z_128, limit_128) > 0i8 ||
+       i128_cmp(maximum_z_128, min_z_128) <= 0i8 || (first / 2i64) >= total {
+        return 1i32
+    }
+    if total <= 0i64 || total > limit {
+        return 1i32
+    }
+    if lo <= 0i64 || hi < lo || hi > limit || first <= 0i64 || first > limit {
+        return 2i32
+    }
+    let max_layers: u64 = if max_layer_count.to_u64() > 4000000u64 { 4000000u64 } else { max_layer_count.to_u64() }
+    if max_layers == 0u64 {
+        return 3i32
+    }
+
+    let steps = Vec.new<i64>()
+    if first >= total {
+        steps.push(first)
+    } else {
+        let target = total
+        let tail = total - first
+        if (tail + hi - 1i64) / hi > tail / lo {
+            let below = (tail / hi) * hi
+            let above = (tail / lo + 1i64) * lo
+            if (above - tail) < (tail - below) && (above - tail) < (lo - lo / 2i64) {
+                target = first + above
+            } else {
+                target = first + below
+            }
+        }
+        let min_needed = 1u64 + ((target - first + hi - 1i64) / hi).to_u64()
+        if min_needed > max_layers {
+            return 3i32
+        }
+        steps.push(first)
+        let cur = first
+        let lo_128 = i128_from_i64(lo)
+        while cur < target {
+            if steps.len() >= max_layers {
+                return 3i32
+            }
+            let remaining = target - cur
+            let desired = c_clamp_i64(c_eval(ctx, cur), lo, hi)
+            let min_after = (remaining + hi - 1i64) / hi - 1i64
+            let max_after = remaining / lo - 1i64
+            let after = c_clamp_i64((remaining - desired) / lo, min_after, max_after)
+            let prod = i128_mul_i64(after, hi)
+            let rem_sub = i128_sub(i128_from_i64(remaining), prod)
+            let step_min_128 = if i128_cmp(rem_sub, lo_128) > 0i8 { rem_sub } else { lo_128 }
+            let step_min = step_min_128.lo.to_i64()
+            let step_max0 = remaining - after * lo
+            let step_max = if hi < step_max0 { hi } else { step_max0 }
+            let step = c_clamp_i64(desired, step_min, step_max)
+            steps.push(step)
+            cur = cur + step
+        }
+    }
+
+    let cursor = minimum_z
+    let layer_z = Vec.with_capacity<i64>(steps.len())
+    let print_z = Vec.with_capacity<i64>(steps.len())
+    for i in 0u64..steps.len() {
+        let step = steps[i]
+        let section = cursor + step / 2i64
+        if i128_cmp(i128_from_i64(section), maximum_z_128) >= 0i8 {
+            return 1i32
+        }
+        layer_z.push(section)
+        cursor = cursor + step
+        print_z.push(cursor)
+    }
+    for i in 0u64..layer_z.len() {
+        out.layer_z.push(layer_z[i])
+        out.print_z.push(print_z[i])
+    }
+    out.min_z = minimum_z
+    out.max_z = maximum_z_128.lo.to_i64()
+    return 0i32
+}
+
+@overflow(wrap)
+pub fn m2_curve_from_slopes_and_schedule(
+    slope_z: [i64],
+    slope_sin: [f64],
+    min_h: i64,
+    max_h: i64,
+    first_h: i64,
+    total_h: i64,
+    quality_detail: f64,
+    max_layers: u32,
+    mut out: CurveResult,
+) -> i32 {
+    out.layer_z.clear()
+    out.print_z.clear()
+    let ctx = CurveCtx {
+        min_h: min_h,
+        max_h: max_h,
+        first_h: first_h,
+        total_h: total_h,
+        quality_detail: quality_detail,
+        smooth_passes: 2i32,
+        smooth_radius: 1000i64,
+        pt_z: Vec.new<i64>(),
+        pt_h: Vec.new<i64>(),
+    }
+    if slope_z.len() > 0u64 && slope_sin.len() > 0u64 {
+        let f_rc = c_from_slopes(mut ctx, slope_z, slope_sin)
+        if f_rc != 0i32 {
+            return f_rc
+        }
+    }
+    return c_build_schedule(mut ctx, max_layers, 0i64, 0i64, mut out)
+}
+
+@overflow(wrap)
+pub fn hash_curve(c: CurveResult) -> u64 {
+    let h = FNV_OFFSET
+    h = fnv_i64_le(h, c.min_z)
+    h = fnv_i64_le(h, c.max_z)
+    h = fnv_u64_le(h, c.layer_z.len())
+    for i in 0u64..c.layer_z.len() {
+        h = fnv_i64_le(h, c.layer_z[i])
+        h = fnv_i64_le(h, c.print_z[i])
+    }
+    return h
+}

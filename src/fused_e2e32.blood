@@ -1,0 +1,1368 @@
+namespace blood_slice
+
+// === Direct E2E Vertical Slicer (i32 fast path) — Wave 8B ===
+//
+// For any mesh whose vertex XY fit within +-2,000,000 mm (+-2 km = +-2e9 um, 100% of
+// desktop 3D-printer models), every snapped coordinate fits `i32` with 147M um headroom:
+// 1. `E2eSeg32` shrinks 32 B -> 16 B (4 segs/cache line, -57 MB DRAM traffic on Su).
+// 2. `HtSlot32` shrinks 24 B -> 16 B (8,192 * 16 B = 128 KiB -> fits M4 L1D inline,
+//    zero dependent pointer chase!).
+// 3. `ux32`/`uy32` shrink 8 B -> 4 B (2x better cache density in clustering, sort, walk).
+// 4. `e32_topo_pure_layer` 4-way unrolls `ft_stable_id_child` (hides FNV latency!) and
+//    uses single-`i64` shoelace area for `|coord| <= 1,000,000 um` (100% bit-exact!).
+// 5. Meshes exceeding +-2 km fall back seamlessly to the `i64` `e2e_slice_to_topo`.
+
+@derive(Copy)
+pub struct E2eSeg32 {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+@derive(Copy)
+pub struct HtSlot32 {
+    pub xy: u64,
+    pub val: u32,
+    pub stamp: u32,
+}
+
+// One 16 B record per clustered vertex. `nb` / `sg` are the XOR of all incident neighbour
+// ids / layer-local segment ids, so on a degree-2 vertex the walk steps with
+// `next = nb ^ prev` and `seg = sg ^ prev_seg` (one dependent load). `first` is the lowest
+// incident segment id, or `0xffff_ffff` once visited.
+@derive(Copy)
+pub struct E32Vlink {
+    pub nb: u32,
+    pub sg: u32,
+    pub first: u32,
+    pub deg: u32,
+}
+
+pub struct E32Workspace {
+    pub tri_span: Vec<u32>,
+    pub layer_diff: Vec<u64>,
+    pub layer_off: Vec<u64>,
+    pub layer_cur: Vec<u64>,
+    pub layer_cnt: Vec<u32>,
+    pub seg_buf: Vec<E2eSeg32>,
+    pub ht: Vec<HtSlot32>,
+    pub stamp: u32,
+    pub ux: Vec<i32>,
+    pub uy: Vec<i32>,
+    pub uord: Vec<u32>,
+    pub uinv: Vec<u32>,
+    pub adj0: Vec<u32>,
+    pub adj1: Vec<u32>,
+    pub seg_ab: Vec<u64>,
+    pub vis: Vec<u8>,
+    pub vis_gen: u8,
+    pub pack_keys: Vec<u64>,
+    pub pack_tmp: Vec<u64>,
+    pub csr_off: Vec<u32>,
+    pub csr_cur: Vec<u32>,
+    pub csr_seg: Vec<u32>,
+    pub csr_nb: Vec<u32>,
+    pub csr_ws: Vec<u32>,
+    pub vl: Vec<E32Vlink>,
+    pub pchunks: Vec<E32PassChunk>,
+    pub tchunks: Vec<E32ParChunk>,
+    pub last_tpar_us: f64,
+    pub last_merge_us: f64,
+}
+
+pub fn E32Workspace.new() -> E32Workspace {
+    E32Workspace {
+        tri_span: Vec.new<u32>(),
+        layer_diff: Vec.new<u64>(),
+        layer_off: Vec.new<u64>(),
+        layer_cur: Vec.new<u64>(),
+        layer_cnt: Vec.new<u32>(),
+        seg_buf: Vec.new<E2eSeg32>(),
+        ht: Vec.new<HtSlot32>(),
+        stamp: 0u32,
+        ux: Vec.new<i32>(),
+        uy: Vec.new<i32>(),
+        uord: Vec.new<u32>(),
+        uinv: Vec.new<u32>(),
+        adj0: Vec.new<u32>(),
+        adj1: Vec.new<u32>(),
+        seg_ab: Vec.new<u64>(),
+        vis: Vec.new<u8>(),
+        vis_gen: 0u8,
+        pack_keys: Vec.new<u64>(),
+        pack_tmp: Vec.new<u64>(),
+        csr_off: Vec.new<u32>(),
+        csr_cur: Vec.new<u32>(),
+        csr_seg: Vec.new<u32>(),
+        csr_nb: Vec.new<u32>(),
+        csr_ws: Vec.new<u32>(),
+        vl: Vec.new<E32Vlink>(),
+        pchunks: Vec.new<E32PassChunk>(),
+        tchunks: Vec.new<E32ParChunk>(),
+        last_tpar_us: 0.0,
+        last_merge_us: 0.0,
+    }
+}
+
+@cold
+fn e32_ensure_seg_len(mut v: Vec<E2eSeg32>, n: u64) {
+    if v.len() < n {
+        let z = E2eSeg32 { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn e32_ensure_ht_len(mut v: Vec<HtSlot32>, n: u64) {
+    if v.len() < n {
+        let z = HtSlot32 { xy: 0u64, val: 0u32, stamp: 0u32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn e32_ensure_vl_len(mut v: Vec<E32Vlink>, n: u64) {
+    if v.len() < n {
+        let z = E32Vlink { nb: 0u32, sg: 0u32, first: 0u32, deg: 0u32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn e32_ensure_tv_len(mut v: Vec<TopoVertex>, n: u64) {
+    if v.len() < n {
+        let z = TopoVertex { id: 0u64, x: 0i64, y: 0i64, layer_index: 0u32, degree: 0u32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn e32_ensure_i32_len(mut v: Vec<i32>, n: u64) {
+    if v.len() < n {
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(0i32) }
+    }
+}
+
+@cold
+fn e32_reset_stamps(mut ht: [HtSlot32]) {
+    let z = HtSlot32 { xy: 0u64, val: 0u32, stamp: 0u32 }
+    std.slice.fill(mut ht, z)
+}
+
+@inline(always)
+@overflow(wrap)
+fn e32_xy_hash_u64(xy: u64) -> u64 {
+    let h = xy * 0xbf58_476d_1ce4_e5b9u64
+    h ^ (h >> 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+fn e32_vid4(lid_prefix: u64, base_vi: u64) -> (u64, u64, u64, u64) {
+    let p: u64 = 1099511628211u64
+    let seed = (lid_prefix ^ 11u64) * p
+    let v0 = base_vi; let v1 = base_vi + 1u64; let v2 = base_vi + 2u64; let v3 = base_vi + 3u64
+    if v3 < 16_777_216u64 {
+        let h0 = (seed ^ (v0 & 0xffu64)) * p; let h1 = (seed ^ (v1 & 0xffu64)) * p
+        let h2 = (seed ^ (v2 & 0xffu64)) * p; let h3 = (seed ^ (v3 & 0xffu64)) * p
+        h0 = (h0 ^ ((v0 >> 8u64) & 0xffu64)) * p; h1 = (h1 ^ ((v1 >> 8u64) & 0xffu64)) * p
+        h2 = (h2 ^ ((v2 >> 8u64) & 0xffu64)) * p; h3 = (h3 ^ ((v3 >> 8u64) & 0xffu64)) * p
+        h0 = (h0 ^ ((v0 >> 16u64) & 0xffu64)) * p; h1 = (h1 ^ ((v1 >> 16u64) & 0xffu64)) * p
+        h2 = (h2 ^ ((v2 >> 16u64) & 0xffu64)) * p; h3 = (h3 ^ ((v3 >> 16u64) & 0xffu64)) * p
+        h0 = h0 * FT_FNV_P5; h1 = h1 * FT_FNV_P5; h2 = h2 * FT_FNV_P5; h3 = h3 * FT_FNV_P5
+        return (
+            if h0 == 0u64 { 1u64 } else { h0 },
+            if h1 == 0u64 { 1u64 } else { h1 },
+            if h2 == 0u64 { 1u64 } else { h2 },
+            if h3 == 0u64 { 1u64 } else { h3 },
+        )
+    }
+    (
+        ft_stable_id_child(lid_prefix, 11u8, v0),
+        ft_stable_id_child(lid_prefix, 11u8, v1),
+        ft_stable_id_child(lid_prefix, 11u8, v2),
+        ft_stable_id_child(lid_prefix, 11u8, v3),
+    )
+}
+
+@cold
+@overflow(wrap)
+fn e32_exact_emit_tri(
+    vx_v: [f64], vy_v: [f64], vz_v: [f64],
+    ia: u64, ib: u64, ic: u64, upper: bool,
+    lz_f: f64, li: u64,
+    mut cur_mut: [u64], mut seg_mut: [E2eSeg32],
+) -> bool {
+    let lx = vx_v[ia]; let ly = vy_v[ia]; let lz_p = vz_v[ia]
+    let mx = vx_v[ib]; let my = vy_v[ib]; let mz_p = vz_v[ib]
+    let hx = vx_v[ic]; let hy = vy_v[ic]; let hz_p = vz_v[ic]
+    if mz_p < lz_p {
+        let tx = lx; let ty = ly; let tz = lz_p
+        lx = mx; ly = my; lz_p = mz_p; mx = tx; my = ty; mz_p = tz
+    }
+    if hz_p < mz_p {
+        let tx = mx; let ty = my; let tz = mz_p
+        mx = hx; my = hy; mz_p = hz_p; hx = tx; hy = ty; hz_p = tz
+        if mz_p < lz_p {
+            let tx2 = lx; let ty2 = ly; let tz2 = lz_p
+            lx = mx; ly = my; lz_p = mz_p; mx = tx2; my = ty2; mz_p = tz2
+        }
+    }
+    let ex = if !upper {
+        e2e_exact_seg(lx, ly, lz_p, mx, my, mz_p, lx, ly, lz_p, hx, hy, hz_p, lz_f)
+    } else {
+        e2e_exact_seg(mx, my, mz_p, hx, hy, hz_p, lx, ly, lz_p, hx, hy, hz_p, lz_f)
+    }
+    if ex.4 {
+        let dst = cur_mut[li]
+        seg_mut[dst] = E2eSeg32 { x0: ex.0.to_i32(), y0: ex.1.to_i32(), x1: ex.2.to_i32(), y1: ex.3.to_i32() }
+        cur_mut[li] = dst + 1u64
+        return true
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+fn e32_emit_run(
+    cx_a0: f64, cy_a0: f64, cx_b0: f64, cy_b0: f64,
+    dxa: f64, dya: f64, dxb: f64, dyb: f64,
+    vx_v: [f64], vy_v: [f64], vz_v: [f64], ia: u64, ib: u64, ic: u64, upper: bool,
+    lz_v: [i64], fl: u64, el: u64,
+    mut cur_mut: [u64], mut seg_mut: [E2eSeg32],
+) -> (u64, u64, u64) {
+    let raw_inc: u64 = 0u64
+    let col_inc: u64 = 0u64
+    let fb_inc: u64 = 0u64
+    let cx_a = cx_a0
+    let cy_a = cy_a0
+    let cx_b = cx_b0
+    let cy_b = cy_b0
+    let round_magic: f64 = 6755399441055744.0
+    let half_lim: f64 = 0.499999
+    let neg_lim: f64 = -0.499999
+    for li in fl..el {
+        let rx0 = (cx_a + round_magic) - round_magic
+        let ry0 = (cy_a + round_magic) - round_magic
+        let rx1 = (cx_b + round_magic) - round_magic
+        let ry1 = (cy_b + round_magic) - round_magic
+        let da0 = rx0 - cx_a; let da1 = ry0 - cy_a
+        let db0 = rx1 - cx_b; let db1 = ry1 - cy_b
+        raw_inc = raw_inc + 1u64
+        if !(da0 >= neg_lim && da0 <= half_lim && da1 >= neg_lim && da1 <= half_lim &&
+             db0 >= neg_lim && db0 <= half_lim && db1 >= neg_lim && db1 <= half_lim) {
+            fb_inc = fb_inc + 1u64
+            if !e32_exact_emit_tri(vx_v, vy_v, vz_v, ia, ib, ic, upper, lz_v[li].to_f64(), li, mut cur_mut, mut seg_mut) {
+                col_inc = col_inc + 1u64
+            }
+        } else {
+            let sx0 = rx0.to_i32(); let sy0 = ry0.to_i32()
+            let sx1 = rx1.to_i32(); let sy1 = ry1.to_i32()
+            // Biasing both halves makes one unsigned 64-bit compare equal to the signed
+            // lexicographic `(x, y)` order, so the (unpredictable) endpoint swap becomes
+            // a branchless select.
+            let k0 = ((sx0.to_u32() ^ 0x8000_0000u32).to_u64() << 32u64) | (sy0.to_u32() ^ 0x8000_0000u32).to_u64()
+            let k1 = ((sx1.to_u32() ^ 0x8000_0000u32).to_u64() << 32u64) | (sy1.to_u32() ^ 0x8000_0000u32).to_u64()
+            if k0 == k1 {
+                col_inc = col_inc + 1u64
+            } else {
+                let dst = cur_mut[li]
+                let swap = k1 < k0
+                seg_mut[dst] = E2eSeg32 {
+                    x0: if swap { sx1 } else { sx0 },
+                    y0: if swap { sy1 } else { sy0 },
+                    x1: if swap { sx0 } else { sx1 },
+                    y1: if swap { sy0 } else { sy1 },
+                }
+                cur_mut[li] = dst + 1u64
+            }
+        }
+        cx_a = cx_a + dxa; cy_a = cy_a + dya
+        cx_b = cx_b + dxb; cy_b = cy_b + dyb
+    }
+    (raw_inc, col_inc, fb_inc)
+}
+
+@inline(never)
+@overflow(wrap)
+fn e32_pass2_slice(
+    vx_v: [f64], vy_v: [f64], vz_v: [f64],
+    ta_v: [u32], tb_v: [u32], tc_v: [u32],
+    lz_v: [i64], ts_v: [u32],
+    tri_n: u64, layer_n: u64,
+    step: i64, inv_step: f64, z1_l: i64, z1_f: f64, z_last_f: f64, step_f: f64,
+    seq_mesh: bool,
+    mut cur_mut: [u64], mut seg_mut: [E2eSeg32],
+) -> (i32, u64, u64, u64) {
+    let fc_u = std.f64.from_bits(FUSED_U_BITS)
+    let fc_margin = (6.0 * 2.0 * 1_000_000_000_000.0) * fc_u
+    let fc_f64_min = std.f64.from_bits(FUSED_MIN_NORMAL)
+    let fc_area_k = 8.0 * fc_u
+    let one_v = std.simd.f64x2.splat(1.0)
+
+    let raw_total: u64 = 0u64
+    let col_total: u64 = 0u64
+    let fb_total: u64 = 0u64
+    if ts_v.len() < tri_n || lz_v.len() < layer_n || cur_mut.len() < layer_n { return (-1i32, 0u64, 0u64, 0u64) }
+    if seq_mesh {
+        let v_need = tri_n * 3u64
+        if vx_v.len() < v_need || vy_v.len() < v_need || vz_v.len() < v_need { return (-1i32, 0u64, 0u64, 0u64) }
+    } else {
+        if ta_v.len() < tri_n || tb_v.len() < tri_n || tc_v.len() < tri_n { return (-1i32, 0u64, 0u64, 0u64) }
+    }
+
+    for ti in 0u64..tri_n {
+        let packed = ts_v[ti]
+        if packed == 0u32 { continue }
+
+        let ia: u64 = 0u64; let ib: u64 = 0u64; let ic: u64 = 0u64
+        let z0: f64 = 0.0; let z1: f64 = 0.0; let z2: f64 = 0.0
+        let x0: f64 = 0.0; let x1: f64 = 0.0; let x2: f64 = 0.0
+        let y0: f64 = 0.0; let y1: f64 = 0.0; let y2: f64 = 0.0
+        if seq_mesh {
+            ia = ti * 3u64; ib = ia + 1u64; ic = ia + 2u64
+            if ic < vx_v.len() && ic < vy_v.len() && ic < vz_v.len() {
+                z0 = vz_v[ia]; z1 = vz_v[ib]; z2 = vz_v[ic]
+                x0 = vx_v[ia]; x1 = vx_v[ib]; x2 = vx_v[ic]
+                y0 = vy_v[ia]; y1 = vy_v[ib]; y2 = vy_v[ic]
+            } else { return (-1i32, 0u64, 0u64, 0u64) }
+        } else {
+            ia = ta_v[ti].to_u64(); ib = tb_v[ti].to_u64(); ic = tc_v[ti].to_u64()
+            z0 = vz_v[ia]; z1 = vz_v[ib]; z2 = vz_v[ic]
+            x0 = vx_v[ia]; x1 = vx_v[ib]; x2 = vx_v[ic]
+            y0 = vy_v[ia]; y1 = vy_v[ib]; y2 = vy_v[ic]
+        }
+
+        let abx_f = x1 - x0; let aby_f = y1 - y0
+        let acx_f = x2 - x0; let acy_f = y2 - y0
+        let lxy_f = abx_f * acy_f; let rxy_f = aby_f * acx_f
+        let bxy = fc_area_k * (std.f64.abs(lxy_f) + std.f64.abs(rxy_f))
+        let dxy = std.f64.abs(lxy_f - rxy_f)
+        let tri_has_area = dxy > fc_f64_min && dxy > bxy
+        if !tri_has_area {
+            let abz_f = z1 - z0; let acz_f = z2 - z0
+            let lyz_f = aby_f * acz_f; let ryz_f = abz_f * acy_f
+            let lzx_f = abz_f * acx_f; let rzx_f = abx_f * acz_f
+            let dyz = std.f64.abs(lyz_f - ryz_f)
+            let byz = fc_area_k * (std.f64.abs(lyz_f) + std.f64.abs(ryz_f))
+            let dzx = std.f64.abs(lzx_f - rzx_f)
+            let bzx = fc_area_k * (std.f64.abs(lzx_f) + std.f64.abs(rzx_f))
+            tri_has_area = (dyz > fc_f64_min && dyz > byz) || (dzx > fc_f64_min && dzx > bzx)
+        }
+
+        let fl: u64 = 0u64; let el: u64 = 0u64
+        if packed < 0xffff_fffeu32 {
+            fl = (packed >> 12u32).to_u64()
+            el = fl + (packed & 0x0fffu32).to_u64()
+            if tri_has_area && step > 0i64 && el > fl && el <= layer_n {
+                let lx = x0; let ly = y0; let lz_p = z0
+                let mx = x1; let my = y1; let mz_p = z1
+                let hx = x2; let hy = y2; let hz_p = z2
+                if mz_p < lz_p {
+                    let tx = lx; let ty = ly; let tz = lz_p
+                    lx = mx; ly = my; lz_p = mz_p; mx = tx; my = ty; mz_p = tz
+                }
+                if hz_p < mz_p {
+                    let tx = mx; let ty = my; let tz = mz_p
+                    mx = hx; my = hy; mz_p = hz_p; hx = tx; hy = ty; hz_p = tz
+                    if mz_p < lz_p {
+                        let tx2 = lx; let ty2 = ly; let tz2 = lz_p
+                        lx = mx; ly = my; lz_p = mz_p; mx = tx2; my = ty2; mz_p = tz2
+                    }
+                }
+                let sz_mid = mz_p * 1000.0
+                let mid_safe = false
+                let split: u64 = fl
+                if sz_mid >= z1_f + 1.0 && sz_mid <= z_last_f - 1.0 {
+                    let q_mid = ((sz_mid - z1_f) * inv_step).to_i64()
+                    let lo_mid = (z1_l + q_mid * step).to_f64()
+                    if sz_mid >= lo_mid + 1.0 && sz_mid <= lo_mid + step_f - 1.0 {
+                        mid_safe = true
+                        let sp = (2i64 + q_mid).to_u64()
+                        split = if sp < fl { fl } else if sp > el { el } else { sp }
+                    }
+                } else if sz_mid < lz_v[fl].to_f64() - 1.0 {
+                    mid_safe = true; split = fl
+                } else if sz_mid > lz_v[el - 1u64].to_f64() + 1.0 {
+                    mid_safe = true; split = el
+                }
+                if mid_safe {
+                    let dz_lh = hz_p - lz_p
+                    if split > fl {
+                        let inv_pair = std.simd.f64x2.div(one_v, std.simd.f64x2.from_array([dz_lh, mz_p - lz_p]))
+                        let inv_lh = std.simd.f64x2.lane(inv_pair, 0u64)
+                        let inv_lm = std.simd.f64x2.lane(inv_pair, 1u64)
+                        let sx_lh = (hx - lx) * inv_lh; let sy_lh = (hy - ly) * inv_lh
+                        let sx_lm = (mx - lx) * inv_lm; let sy_lm = (my - ly) * inv_lm
+                        let lz0_f = lz_v[fl].to_f64()
+                        let dz0 = lz0_f - lz_p * 1000.0
+                        let lx1000 = lx * 1000.0; let ly1000 = ly * 1000.0
+                        let r0 = e32_emit_run(
+                            lx1000 + dz0 * sx_lm, ly1000 + dz0 * sy_lm,
+                            lx1000 + dz0 * sx_lh, ly1000 + dz0 * sy_lh,
+                            sx_lm * step_f, sy_lm * step_f, sx_lh * step_f, sy_lh * step_f,
+                            vx_v, vy_v, vz_v, ia, ib, ic, false,
+                            lz_v, fl, split, mut cur_mut, mut seg_mut,
+                        )
+                        raw_total = raw_total + r0.0; col_total = col_total + r0.1; fb_total = fb_total + r0.2
+                        if el > split {
+                            let inv_mh = 1.0 / (hz_p - mz_p)
+                            let sx_mh = (hx - mx) * inv_mh; let sy_mh = (hy - my) * inv_mh
+                            let lzs_f = lz_v[split].to_f64()
+                            let dz_a1 = lzs_f - mz_p * 1000.0
+                            let dz_b1 = lzs_f - lz_p * 1000.0
+                            let r1 = e32_emit_run(
+                                mx * 1000.0 + dz_a1 * sx_mh, my * 1000.0 + dz_a1 * sy_mh,
+                                lx1000 + dz_b1 * sx_lh, ly1000 + dz_b1 * sy_lh,
+                                sx_mh * step_f, sy_mh * step_f, sx_lh * step_f, sy_lh * step_f,
+                                vx_v, vy_v, vz_v, ia, ib, ic, true,
+                                lz_v, split, el, mut cur_mut, mut seg_mut,
+                            )
+                            raw_total = raw_total + r1.0; col_total = col_total + r1.1; fb_total = fb_total + r1.2
+                        }
+                    } else if el > split {
+                        let inv_pair = std.simd.f64x2.div(one_v, std.simd.f64x2.from_array([dz_lh, hz_p - mz_p]))
+                        let inv_lh = std.simd.f64x2.lane(inv_pair, 0u64)
+                        let inv_mh = std.simd.f64x2.lane(inv_pair, 1u64)
+                        let sx_lh = (hx - lx) * inv_lh; let sy_lh = (hy - ly) * inv_lh
+                        let sx_mh = (hx - mx) * inv_mh; let sy_mh = (hy - my) * inv_mh
+                        let lzs_f = lz_v[split].to_f64()
+                        let dz_a1 = lzs_f - mz_p * 1000.0
+                        let dz_b1 = lzs_f - lz_p * 1000.0
+                        let r1 = e32_emit_run(
+                            mx * 1000.0 + dz_a1 * sx_mh, my * 1000.0 + dz_a1 * sy_mh,
+                            lx * 1000.0 + dz_b1 * sx_lh, ly * 1000.0 + dz_b1 * sy_lh,
+                            sx_mh * step_f, sy_mh * step_f, sx_lh * step_f, sy_lh * step_f,
+                            vx_v, vy_v, vz_v, ia, ib, ic, true,
+                            lz_v, split, el, mut cur_mut, mut seg_mut,
+                        )
+                        raw_total = raw_total + r1.0; col_total = col_total + r1.1; fb_total = fb_total + r1.2
+                    }
+                    continue
+                }
+            }
+        } else {
+            let sd = fm1_slow_span_decode(lz_v, layer_n, packed, x0, x1, x2, y0, y1, y2, z0, z1, z2)
+            if sd.2 != 0u8 { continue }
+            fl = sd.0; el = sd.1
+        }
+
+        for li in fl..el {
+            let lz = lz_v[li]; let lz_f = lz.to_f64()
+            let d0 = std.f64.fma(z0, 1000.0, -lz_f)
+            let d1 = std.f64.fma(z1, 1000.0, -lz_f)
+            let d2 = std.f64.fma(z2, 1000.0, -lz_f)
+            let fx0: f64 = 0.0; let fy0: f64 = 0.0; let fx1: f64 = 0.0; let fy1: f64 = 0.0
+            let emit = false
+            if tri_has_area && std.f64.abs(d0) > fc_margin && std.f64.abs(d1) > fc_margin && std.f64.abs(d2) > fc_margin {
+                let mask_f: u32 = 0u32
+                if d0 > 0.0 { mask_f = mask_f | 1u32 }
+                if d1 > 0.0 { mask_f = mask_f | 2u32 }
+                if d2 > 0.0 { mask_f = mask_f | 4u32 }
+                if mask_f == 0u32 || mask_f == 7u32 { continue }
+                let a0x = x0; let a0y = y0; let a0d = d0; let a1x = x1; let a1y = y1; let a1d = d1
+                let b0x = x2; let b0y = y2; let b0d = d2; let b1x = x0; let b1y = y0; let b1d = d0
+                if mask_f == 2u32 || mask_f == 5u32 {
+                    b0x = x1; b0y = y1; b0d = d1; b1x = x2; b1y = y2; b1d = d2
+                } else if mask_f == 3u32 || mask_f == 4u32 {
+                    a0x = x1; a0y = y1; a0d = d1; a1x = x2; a1y = y2; a1d = d2
+                }
+                let bel_a = std.f64.abs(a0d); let abv_a = std.f64.abs(a1d)
+                let min_a = if abv_a < bel_a { abv_a } else { bel_a }
+                let ta = min_a / (bel_a + abv_a)
+                if abv_a < bel_a || (abv_a == bel_a && a0d > 0.0) {
+                    fx0 = (a1x + ta * (a0x - a1x)) + 0.0; fy0 = (a1y + ta * (a0y - a1y)) + 0.0
+                } else {
+                    fx0 = (a0x + ta * (a1x - a0x)) + 0.0; fy0 = (a0y + ta * (a1y - a0y)) + 0.0
+                }
+                let bel_b = std.f64.abs(b0d); let abv_b = std.f64.abs(b1d)
+                let min_b = if abv_b < bel_b { abv_b } else { bel_b }
+                let tb = min_b / (bel_b + abv_b)
+                if abv_b < bel_b || (abv_b == bel_b && b0d > 0.0) {
+                    fx1 = (b1x + tb * (b0x - b1x)) + 0.0; fy1 = (b1y + tb * (b0y - b1y)) + 0.0
+                } else {
+                    fx1 = (b0x + tb * (b1x - b0x)) + 0.0; fy1 = (b0y + tb * (b1y - b0y)) + 0.0
+                }
+                if fx0 == fx1 && fy0 == fy1 { continue }
+                emit = true
+            } else {
+                let si = fm1_slow_intersect(x0, x1, x2, y0, y1, y2, z0, z1, z2, lz)
+                if si.6 == 1u8 { fx0 = si.0; fy0 = si.1; fx1 = si.2; fy1 = si.3; emit = true }
+                else if si.6 >= 254u8 { return (-12i32, 0u64, 0u64, 0u64) }
+            }
+            if !emit { continue }
+            raw_total = raw_total + 1u64
+            let sx0 = std.f64.round(fx0 * 1000.0).to_i32()
+            let sy0 = std.f64.round(fy0 * 1000.0).to_i32()
+            let sx1 = std.f64.round(fx1 * 1000.0).to_i32()
+            let sy1 = std.f64.round(fy1 * 1000.0).to_i32()
+            if sx0 == sx1 && sy0 == sy1 { col_total = col_total + 1u64; continue }
+            let dst = cur_mut[li]
+            if sx1 < sx0 || (sx1 == sx0 && sy1 < sy0) {
+                seg_mut[dst] = E2eSeg32 { x0: sx1, y0: sy1, x1: sx0, y1: sy0 }
+            } else {
+                seg_mut[dst] = E2eSeg32 { x0: sx0, y0: sy0, x1: sx1, y1: sy1 }
+            }
+            cur_mut[li] = dst + 1u64
+        }
+    }
+    (0i32, raw_total, col_total, fb_total)
+}
+
+@inline(never)
+@overflow(wrap)
+fn e32_cluster_layer(
+    segs: [E2eSeg32], base: u64, cnt: u64, mask: u64, cur_stamp: u32,
+    mut ht: [HtSlot32], mut ux: [i32], mut uy: [i32],
+    mut seg_ab: [u64], mut vl: [E32Vlink],
+) -> (u64, i32, i32, i32, i32) {
+    let end_src = base + cnt
+    let need_u = cnt * 2u64
+    if vl.len() < need_u || segs.len() < end_src || seg_ab.len() < cnt || ux.len() < need_u || uy.len() < need_u || ht.len() <= mask {
+        return (0xffff_ffff_ffff_ffffu64, 0i32, 0i32, 0i32, 0i32)
+    }
+    let nv_u32: u32 = 0u32
+    if cnt == 0u64 { return (0u64, 0i32, 0i32, 0i32, 0i32) }
+    let sg_init = segs[base]
+    let min_x: i32 = sg_init.x0; let max_x: i32 = sg_init.x0
+    let min_y: i32 = sg_init.y0; let max_y: i32 = sg_init.y0
+
+    for k in 0u64..cnt {
+        let sg = segs[base + k]
+        let x0 = sg.x0; let y0 = sg.y0; let x1 = sg.x1; let y1 = sg.y1
+        let xy0 = (x0.to_u32().to_u64() << 32u64) | y0.to_u32().to_u64()
+        let xy1 = (x1.to_u32().to_u64() << 32u64) | y1.to_u32().to_u64()
+        let ku = k.to_u32()
+        // A repeated point is already inside the box: no-op on a hit.
+        min_x = if x0 < min_x { x0 } else { min_x }; min_x = if x1 < min_x { x1 } else { min_x }
+        max_x = if x0 > max_x { x0 } else { max_x }; max_x = if x1 > max_x { x1 } else { max_x }
+        min_y = if y0 < min_y { y0 } else { min_y }; min_y = if y1 < min_y { y1 } else { min_y }
+        max_y = if y0 > max_y { y0 } else { max_y }; max_y = if y1 > max_y { y1 } else { max_y }
+
+        // "New vertex or already seen" is close to a coin flip on closed contours, so both
+        // outcomes share one branchless path: the next free vertex record is written
+        // speculatively at `nv_u32` and only kept when the slot was empty. At most
+        // `2 * cnt - 1` vertices exist before any endpoint, so the index is `< need_u`.
+        // The only branch left is the rare "occupied by another key" probe step.
+        let slot = e32_xy_hash_u64(xy0) & mask
+        let s0 = ht[slot]
+        while ((if s0.stamp == cur_stamp { 1u32 } else { 0u32 }) & (if s0.xy != xy0 { 1u32 } else { 0u32 })) != 0u32 {
+            slot = (slot + 1u64) & mask
+            s0 = ht[slot]
+        }
+        let new0: u32 = if s0.stamp != cur_stamp { 1u32 } else { 0u32 }
+        let va: u32 = if s0.stamp != cur_stamp { nv_u32 } else { s0.val }
+        let uid0 = nv_u32.to_u64()
+        ux[uid0] = x0; uy[uid0] = y0
+        vl[uid0] = E32Vlink { nb: 0u32, sg: 0u32, first: ku, deg: 0u32 }
+        ht[slot] = HtSlot32 { xy: xy0, val: va, stamp: cur_stamp }
+        nv_u32 = nv_u32 + new0
+
+        // Loaded after the first endpoint's store, so a shared slot is seen.
+        let slot1 = e32_xy_hash_u64(xy1) & mask
+        let s1 = ht[slot1]
+        while ((if s1.stamp == cur_stamp { 1u32 } else { 0u32 }) & (if s1.xy != xy1 { 1u32 } else { 0u32 })) != 0u32 {
+            slot1 = (slot1 + 1u64) & mask
+            s1 = ht[slot1]
+        }
+        let new1: u32 = if s1.stamp != cur_stamp { 1u32 } else { 0u32 }
+        let vb: u32 = if s1.stamp != cur_stamp { nv_u32 } else { s1.val }
+        let uid1 = nv_u32.to_u64()
+        ux[uid1] = x1; uy[uid1] = y1
+        vl[uid1] = E32Vlink { nb: 0u32, sg: 0u32, first: ku, deg: 0u32 }
+        ht[slot1] = HtSlot32 { xy: xy1, val: vb, stamp: cur_stamp }
+        nv_u32 = nv_u32 + new1
+
+        let va_u = va.to_u64(); let vb_u = vb.to_u64()
+        let la = vl[va_u]
+        vl[va_u] = E32Vlink { nb: la.nb ^ vb, sg: la.sg ^ ku, first: la.first, deg: la.deg + 1u32 }
+        let lb = vl[vb_u]
+        vl[vb_u] = E32Vlink { nb: lb.nb ^ va, sg: lb.sg ^ ku, first: lb.first, deg: lb.deg + 1u32 }
+        seg_ab[k] = (va_u << 32u64) | vb_u
+    }
+    (nv_u32.to_u64(), min_x, max_x, min_y, max_y)
+}
+
+// Packed `(x, y)` from a sort key `(x - min_x) << 44 | (y - min_y) << 24 | id`.
+@inline(always)
+@overflow(wrap)
+fn e32_key_xy(key: u64, min_x: i32, min_y: i32) -> u64 {
+    let x = min_x.to_u32() + (key >> 44u64).to_u32()
+    let y = min_y.to_u32() + ((key >> 24u64) & 0x000f_ffffu64).to_u32()
+    (x.to_u64() << 32u64) | y.to_u64()
+}
+
+@overflow(wrap)
+fn e32_pack_verts(
+    mut uord: [u32], mut uinv: [u32], mut keys: [u64], mut tmp: [u64],
+    ux: [i32], uy: [i32], nv: u64, min_x: i32, min_y: i32, x_span: u64, y_span: u64,
+) -> bool {
+    if nv == 0u64 { return true }
+    if nv > 16_777_215u64 || x_span > 1_048_575u64 || y_span > 1_048_575u64 { return false }
+    if keys.len() < nv || tmp.len() < nv || uord.len() < nv || uinv.len() < nv || ux.len() < nv || uy.len() < nv { return false }
+    let ux_s: [i32] = ux[0u64..nv]
+    let uy_s: [i32] = uy[0u64..nv]
+    for i in 0u64..nv {
+        let xk = (ux_s[i] - min_x).to_u64()
+        let yk = (uy_s[i] - min_y).to_u64()
+        keys[i] = (xk << 44u64) | (yk << 24u64) | i
+    }
+    // On success `keys[r]` holds the packed `(x, y)` of rank `r`, decoded from the sorted
+    // key itself instead of gathering `ux` / `uy` through `uord`.
+    if nv == 1u64 {
+        uord[0] = 0u32; uinv[0] = 0u32
+        keys[0] = (ux_s[0].to_u32().to_u64() << 32u64) | uy_s[0].to_u32().to_u64()
+        return true
+    }
+    if nv < 64u64 {
+        for a in 1u64..nv {
+            let kv = keys[a]; let kk = kv >> 24u64; let j = a
+            while j > 0u64 && (keys[j - 1u64] >> 24u64) > kk { keys[j] = keys[j - 1u64]; j = j - 1u64 }
+            keys[j] = kv
+        }
+        for r in 0u64..nv {
+            let key = keys[r]; let u = (key & 0x00ff_ffffu64).to_u32()
+            uord[r] = u; uinv[u.to_u64()] = r.to_u32(); keys[r] = e32_key_xy(key, min_x, min_y)
+        }
+        return true
+    }
+    let span40 = (x_span << 20u64) | y_span
+    let sig: u64 = if span40 == 0u64 { 0u64 } else { 64u64 - std.u64.leading_zeros(span40) }
+    if nv < 512u64 {
+        let sh8 = if sig > 8u64 { sig - 8u64 } else { 0u64 }
+        let shift8 = 24u64 + sh8
+        let bcnt8: [u32; 256] = [0u32; 256]
+        for i in 0u64..nv { let b = (keys[i] >> shift8) & 255u64; let c8 = bcnt8[b]; bcnt8[b] = c8 + 1u32 }
+        let acc8: u32 = 0u32
+        for b in 0u64..256u64 { let c = bcnt8[b]; bcnt8[b] = acc8; acc8 = acc8 + c }
+        for i in 0u64..nv {
+            let k = keys[i]; let b = (k >> shift8) & 255u64
+            let p = bcnt8[b]; tmp[p.to_u64()] = k; bcnt8[b] = p + 1u32
+        }
+        let lo_b: u64 = 0u64
+        for b in 0u64..256u64 {
+            let hi_b = bcnt8[b].to_u64(); let m = hi_b - lo_b
+            if m > 1u64 {
+                if m <= 24u64 {
+                    for a in (lo_b + 1u64)..hi_b {
+                        let kv = tmp[a]; let kk = kv >> 24u64; let j = a
+                        while j > lo_b && (tmp[j - 1u64] >> 24u64) > kk { tmp[j] = tmp[j - 1u64]; j = j - 1u64 }
+                        tmp[j] = kv
+                    }
+                } else { ft_qsort_u64_keys(mut tmp, lo_b, hi_b) }
+            }
+            lo_b = hi_b
+        }
+        for r in 0u64..nv {
+            let key = tmp[r]; let u = (key & 0x00ff_ffffu64).to_u32()
+            uord[r] = u; uinv[u.to_u64()] = r.to_u32(); keys[r] = e32_key_xy(key, min_x, min_y)
+        }
+        return true
+    }
+    let sh = if sig > 10u64 { sig - 10u64 } else { 0u64 }
+    let shift = 24u64 + sh
+    let bcnt: [u32; 1024] = [0u32; 1024]
+    for i in 0u64..nv { let b = (keys[i] >> shift) & 1023u64; let c = bcnt[b]; bcnt[b] = c + 1u32 }
+    let acc: u32 = 0u32
+    for b in 0u64..1024u64 { let c = bcnt[b]; bcnt[b] = acc; acc = acc + c }
+    for i in 0u64..nv {
+        let k = keys[i]; let b = (k >> shift) & 1023u64
+        let p = bcnt[b]; tmp[p.to_u64()] = k; bcnt[b] = p + 1u32
+    }
+    let lo_b: u64 = 0u64
+    for b in 0u64..1024u64 {
+        let hi_b = bcnt[b].to_u64(); let m = hi_b - lo_b
+        if m > 1u64 {
+            if m <= 24u64 {
+                for a in (lo_b + 1u64)..hi_b {
+                    let kv = tmp[a]; let kk = kv >> 24u64; let j = a
+                    while j > lo_b && (tmp[j - 1u64] >> 24u64) > kk { tmp[j] = tmp[j - 1u64]; j = j - 1u64 }
+                    tmp[j] = kv
+                }
+            } else { ft_qsort_u64_keys(mut tmp, lo_b, hi_b) }
+        }
+        lo_b = hi_b
+    }
+    for r in 0u64..nv {
+        let key = tmp[r]; let u = (key & 0x00ff_ffffu64).to_u32()
+        uord[r] = u; uinv[u.to_u64()] = r.to_u32(); keys[r] = e32_key_xy(key, min_x, min_y)
+    }
+    true
+}
+
+@cold
+fn e32_sort_verts_fallback(mut ord: [u32], ux: [i32], uy: [i32], n: u64) {
+    let i64_x = Vec.with_capacity<i64>(n)
+    let i64_y = Vec.with_capacity<i64>(n)
+    for k in 0u64..n { i64_x.push(ux[k].to_i64()); i64_y.push(uy[k].to_i64()) }
+    ft_sort_verts(mut ord, i64_x, i64_y, n)
+}
+
+@cold
+fn e32_fallback_layer(
+    segs: [E2eSeg32], li_u32: u32, lid: u64, base: u64, cnt: u64,
+    v_off: u64, p_off: u64, mut out: TopoResult,
+) -> (i32, u64, u64, u64) {
+    let tmp_m1 = M1Result.new(0u64, 1u64, cnt)
+    tmp_m1.snap_layers.push(LayerDesc { offset: 0u64, count: cnt.to_u32() })
+    for k in 0u64..cnt {
+        let sg = segs[base + k]
+        tmp_m1.snap_layer_idx.push(0u32)
+        tmp_m1.snap_tri_idx.push(k.to_u32())
+        tmp_m1.snap_seg_ids.push(k + 1u64)
+        tmp_m1.snap_tri_ids.push(k + 1u64)
+        tmp_m1.snap_edge_a.push(1u8); tmp_m1.snap_edge_b.push(2u8)
+        tmp_m1.snap_x0.push(sg.x0.to_i64()); tmp_m1.snap_y0.push(sg.y0.to_i64())
+        tmp_m1.snap_x1.push(sg.x1.to_i64()); tmp_m1.snap_y1.push(sg.y1.to_i64())
+        tmp_m1.snap_err_x0.push(0.0); tmp_m1.snap_err_y0.push(0.0)
+        tmp_m1.snap_err_x1.push(0.0); tmp_m1.snap_err_y1.push(0.0)
+    }
+    tmp_m1.snap_kept_count = cnt
+    let tmp_s = Schedule {
+        minimum_z: 0i64, maximum_z: 0i64, first_plane_z: 0i64,
+        first_layer_height: 0i64, layer_step: 0i64,
+        layer_z: [0i64].to_vec(), print_z: [0i64].to_vec(), layer_ids: [lid].to_vec(),
+    }
+    let tmp_t = TopoResult.new()
+    let rc = m2_topology_reconstruct(tmp_s, tmp_m1, mut tmp_t)
+    if rc != 0i32 { return (rc, 0u64, 0u64, 0u64) }
+    let pv_base = out.path_verts.len()
+    let ps_base = out.path_segs.len()
+    for v in tmp_t.vertices {
+        out.vertices.push(TopoVertex { id: v.id, x: v.x, y: v.y, layer_index: li_u32, degree: v.degree })
+    }
+    for pv in tmp_t.path_verts { out.path_verts.push((v_off + pv.to_u64()).to_u32()) }
+    for ps in tmp_t.path_segs { out.path_segs.push((base + ps.to_u64()).to_u32()) }
+    for p in tmp_t.paths {
+        out.paths.push(TopoPath {
+            area_lo: p.area_lo, area_hi: p.area_hi, id: p.id,
+            vertex_offset: pv_base + p.vertex_offset, segment_offset: ps_base + p.segment_offset,
+            layer_index: li_u32, vertex_count: p.vertex_count, segment_count: p.segment_count,
+            kind: p.kind, winding: p.winding,
+        })
+    }
+    out.layers.push(TopoLayer {
+        vertex_offset: v_off, vertex_count: tmp_t.vertices.len().to_u32(),
+        path_offset: p_off, path_count: tmp_t.paths.len().to_u32(),
+    })
+    (0i32, tmp_t.open_chain_count, tmp_t.degen_loop_count, tmp_t.non_manifold_count)
+}
+
+@inline(never)
+@overflow(wrap)
+fn e32_all_deg2(vl: [E32Vlink], nv: u64) -> bool {
+    // Every vertex of the layer has degree exactly 2.
+    if vl.len() < nv { return false }
+    let bad: u32 = 0u32
+    for i in 0u64..nv { bad = bad | (vl[i].deg ^ 2u32) }
+    bad == 0u32
+}
+
+// All-degree-2 layer (`nv == cnt`). `rxy` is in rank order; `ux`, `uy`, `uinv`, `seg_ab`
+// and `vl` are in first-seen vertex numbering, so the walk needs no remap pass.
+@inline(never)
+@overflow(wrap)
+fn e32_topo_pure_layer(
+    lid_prefix: u64, li_u32: u32, base: u64, cnt: u64, nv: u64,
+    v_off: u64, p_off: u64, area64_safe: bool,
+    ux: [i32], uy: [i32], uord: [u32], uinv: [u32],
+    seg_ab: [u64], mut vl: [E32Vlink], rxy: [u64],
+    mut out: TopoResult,
+) -> u64 {
+    if nv != cnt || vl.len() < nv || uord.len() < nv || uinv.len() < nv || rxy.len() < nv ||
+       ux.len() < nv || uy.len() < nv || seg_ab.len() < cnt {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let ux_s: [i32] = ux[0u64..nv]
+    let uy_s: [i32] = uy[0u64..nv]
+    let uord_s: [u32] = uord[0u64..nv]
+    let uinv_s: [u32] = uinv[0u64..nv]
+    let rxy_s: [u64] = rxy[0u64..nv]
+    let seg_ab_s: [u64] = seg_ab[0u64..cnt]
+    let pv_base = out.path_verts.len()
+    let ps_base = out.path_segs.len()
+    let v_end = v_off + nv
+    let pv_end = pv_base + cnt
+    let ps_end = ps_base + cnt
+    e32_ensure_tv_len(mut out.vertices, v_end)
+    fm1_ensure_u32_len(mut out.path_verts, pv_end)
+    fm1_ensure_u32_len(mut out.path_segs, ps_end)
+    let v_mut: [TopoVertex] = std.Vec.view_of_mut(mut out.vertices)
+    let pv_mut: [u32] = std.Vec.view_of_mut(mut out.path_verts)
+    let ps_mut: [u32] = std.Vec.view_of_mut(mut out.path_segs)
+    if v_mut.len() < v_end || pv_mut.len() < pv_end || ps_mut.len() < ps_end {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    // 4-way unrolled vertex ID emit, streaming the rank-ordered packed `(x, y)`.
+    let vi: u64 = 0u64
+    while vi + 4u64 <= nv {
+        let p0 = rxy_s[vi]; let p1 = rxy_s[vi + 1u64]
+        let p2 = rxy_s[vi + 2u64]; let p3 = rxy_s[vi + 3u64]
+        let x0 = (p0 >> 32u64).to_u32().to_i32(); let y0 = p0.to_u32().to_i32()
+        let x1 = (p1 >> 32u64).to_u32().to_i32(); let y1 = p1.to_u32().to_i32()
+        let x2 = (p2 >> 32u64).to_u32().to_i32(); let y2 = p2.to_u32().to_i32()
+        let x3 = (p3 >> 32u64).to_u32().to_i32(); let y3 = p3.to_u32().to_i32()
+        let ids = e32_vid4(lid_prefix, vi)
+        let dv = v_off + vi
+        v_mut[dv] = TopoVertex { id: ids.0, x: x0.to_i64(), y: y0.to_i64(), layer_index: li_u32, degree: 2u32 }
+        v_mut[dv + 1u64] = TopoVertex { id: ids.1, x: x1.to_i64(), y: y1.to_i64(), layer_index: li_u32, degree: 2u32 }
+        v_mut[dv + 2u64] = TopoVertex { id: ids.2, x: x2.to_i64(), y: y2.to_i64(), layer_index: li_u32, degree: 2u32 }
+        v_mut[dv + 3u64] = TopoVertex { id: ids.3, x: x3.to_i64(), y: y3.to_i64(), layer_index: li_u32, degree: 2u32 }
+        vi = vi + 4u64
+    }
+    while vi < nv {
+        let p = rxy_s[vi]
+        let vx = (p >> 32u64).to_u32().to_i32(); let vy = p.to_u32().to_i32()
+        v_mut[v_off + vi] = TopoVertex {
+            id: ft_stable_id_child(lid_prefix, 11u8, vi),
+            x: vx.to_i64(), y: vy.to_i64(), layer_index: li_u32, degree: 2u32,
+        }
+        vi = vi + 1u64
+    }
+    let degen_inc: u64 = 0u64
+    let local_loop_id: u64 = 0u64
+    let step_i: u64 = 0u64
+    let sentinel: u32 = 0xffff_ffffu32
+    let v_off32 = v_off.to_u32()
+    let base32 = base.to_u32()
+    // Every vertex is on exactly one cycle and is visited once, so the walks write
+    // exactly `nv == cnt` entries of `path_verts` / `path_segs`.
+    for start_r in 0u64..nv {
+        let start_v = uord_s[start_r]
+        let start_u = start_v.to_u64()
+        let sl = vl[start_u]
+        if sl.first == sentinel { continue }
+        // Leave towards the lower-ranked neighbour (ties: the lower segment).
+        let s0 = sl.first
+        let ab0 = seg_ab_s[s0.to_u64()]
+        let n0 = (ab0 >> 32u64).to_u32() ^ ab0.to_u32() ^ start_v
+        let n1 = sl.nb ^ n0
+        let use_n1 = uinv_s[n1.to_u64()] < uinv_s[n0.to_u64()]
+        let cur_s: u32 = if use_n1 { sl.sg ^ s0 } else { s0 }
+        let next_v: u32 = if use_n1 { n1 } else { n0 }
+        vl[start_u].first = sentinel
+        let step_0 = step_i
+        let pv_off = pv_base + step_i
+        let ps_off = ps_base + step_i
+        let cur_v: u32 = start_v
+        let area = i128_zero()
+        let px = ux_s[start_u].to_i64()
+        let py = uy_s[start_u].to_i64()
+        if area64_safe {
+            let area64: i64 = 0i64
+            while true {
+                if step_i < cnt {
+                    pv_mut[pv_base + step_i] = v_off32 + uinv_s[cur_v.to_u64()]
+                    ps_mut[ps_base + step_i] = base32 + cur_s
+                }
+                step_i = step_i + 1u64
+                let nu = next_v.to_u64()
+                let nx = ux_s[nu].to_i64(); let ny = uy_s[nu].to_i64()
+                area64 = area64 + (px * ny - py * nx)
+                px = nx; py = ny
+                if next_v == start_v { break }
+                let l = vl[nu]
+                vl[nu].first = sentinel
+                let after = l.nb ^ cur_v
+                cur_s = cur_s ^ l.sg
+                cur_v = next_v
+                next_v = after
+            }
+            area = i128_from_i64(area64)
+        } else {
+            while true {
+                if step_i < cnt {
+                    pv_mut[pv_base + step_i] = v_off32 + uinv_s[cur_v.to_u64()]
+                    ps_mut[ps_base + step_i] = base32 + cur_s
+                }
+                step_i = step_i + 1u64
+                let nu = next_v.to_u64()
+                let nx = ux_s[nu].to_i64(); let ny = uy_s[nu].to_i64()
+                area = i128_add(area, ft_cross_term(px, py, nx, ny))
+                px = nx; py = ny
+                if next_v == start_v { break }
+                let l = vl[nu]
+                vl[nu].first = sentinel
+                let after = l.nb ^ cur_v
+                cur_s = cur_s ^ l.sg
+                cur_v = next_v
+                next_v = after
+            }
+        }
+        let seg_cnt = (step_i - step_0).to_u32()
+        let pid = ft_stable_id_child(lid_prefix, 7u8, local_loop_id)
+        local_loop_id = local_loop_id + 1u64
+        let w: i8 = if seg_cnt >= 3u32 { ft_i128_sign(area) } else { area = i128_zero(); 0i8 }
+        let pkind: u8 = if w == 0i8 { degen_inc = degen_inc + 1u64; 3u8 } else { 1u8 }
+        out.paths.push(TopoPath {
+            area_lo: area.lo, area_hi: area.hi, id: pid,
+            vertex_offset: pv_off, segment_offset: ps_off,
+            layer_index: li_u32, vertex_count: seg_cnt, segment_count: seg_cnt,
+            kind: pkind, winding: w,
+        })
+    }
+    out.layers.push(TopoLayer {
+        vertex_offset: v_off, vertex_count: nv.to_u32(),
+        path_offset: p_off, path_count: (out.paths.len() - p_off).to_u32(),
+    })
+    degen_inc
+}
+
+@cold
+@overflow(wrap)
+fn e32_topo_general_layer(
+    lid_prefix: u64, li_u32: u32, base: u64, cnt: u64, nv: u64,
+    v_off: u64, p_off: u64, vis_mark: u8,
+    ux: [i32], uy: [i32], uord: [u32], uinv: [u32],
+    mut seg_ab: [u64],
+    mut deg: [u32], mut csr_off: [u32], mut csr_cur: [u32],
+    mut csr_seg: [u32], mut csr_nb: [u32],
+    mut walk_next: [u32], mut walk_seg: [u32], mut vis: [u8], mut rxy: [u64],
+    mut out: TopoResult,
+) -> (i32, u64, u64, u64) {
+    let e2 = cnt * 2u64
+    if nv > uinv.len() || nv + 1u64 > csr_off.len() || nv > csr_cur.len() ||
+       nv > deg.len() || nv > walk_next.len() || nv > walk_seg.len() ||
+       e2 > csr_seg.len() || e2 > csr_nb.len() || cnt > seg_ab.len() ||
+       cnt > vis.len() || nv > uord.len() ||
+       nv > ux.len() || nv > uy.len() || nv > rxy.len() {
+        return (-1i32, 0u64, 0u64, 0u64)
+    }
+    for vi in 0u64..nv {
+        deg[vi] = 0u32
+        walk_next[vi] = 0u32
+        walk_seg[vi] = 0u32
+    }
+    for k in 0u64..cnt {
+        let ab = seg_ab[k]
+        let va = uinv[ab >> 32u64].to_u64()
+        let vb = uinv[ab & 0xffff_ffffu64].to_u64()
+        seg_ab[k] = (va << 32u64) | vb
+        deg[va] = deg[va] + 1u32
+        deg[vb] = deg[vb] + 1u32
+    }
+    let acc: u32 = 0u32
+    let nm_inc: u64 = 0u64
+    for vi in 0u64..nv {
+        csr_off[vi] = acc
+        csr_cur[vi] = acc
+        let d = deg[vi]
+        if d > 2u32 { nm_inc = nm_inc + 1u64 }
+        acc = acc + d
+        let old = uord[vi].to_u64()
+        let vx = ux[old]; let vy = uy[old]
+        rxy[vi] = (vx.to_u32().to_u64() << 32u64) | vy.to_u32().to_u64()
+        out.vertices.push(TopoVertex {
+            id: ft_stable_id_child(lid_prefix, 11u8, vi),
+            x: vx.to_i64(), y: vy.to_i64(), layer_index: li_u32, degree: d,
+        })
+    }
+    csr_off[nv] = acc
+    for k in 0u64..cnt {
+        let ab = seg_ab[k]
+        let va = ab >> 32u64
+        let vb = ab & 0xffff_ffffu64
+        let ku = k.to_u32()
+        let p = csr_cur[va].to_u64()
+        csr_seg[p] = ku; csr_nb[p] = vb.to_u32(); csr_cur[va] = (p + 1u64).to_u32()
+        let q = csr_cur[vb].to_u64()
+        csr_seg[q] = ku; csr_nb[q] = va.to_u32(); csr_cur[vb] = (q + 1u64).to_u32()
+    }
+    let open_inc: u64 = 0u64
+    let degen_inc: u64 = 0u64
+    let segs_emitted: u64 = 0u64
+    let local_loops: u64 = 0u64
+    let local_chains: u64 = 0u64
+    let cursor0: u64 = 0u64
+    let cursor1: u64 = 0u64
+    while segs_emitted < cnt {
+        let start_v: u64 = 0u64
+        let found_start = false
+        while cursor0 < nv {
+            if deg[cursor0] == 1u32 {
+                let s0 = csr_seg[csr_off[cursor0].to_u64()].to_u64()
+                if vis[s0] != vis_mark {
+                    start_v = cursor0; found_start = true; break
+                }
+            }
+            cursor0 = cursor0 + 1u64
+        }
+        if !found_start {
+            while cursor1 < nv {
+                let os = csr_off[cursor1].to_u64()
+                let oe = csr_off[cursor1 + 1u64].to_u64()
+                let has_u = false
+                for sc in os..oe {
+                    if vis[csr_seg[sc].to_u64()] != vis_mark { has_u = true; break }
+                }
+                if has_u { start_v = cursor1; found_start = true; break }
+                cursor1 = cursor1 + 1u64
+            }
+        }
+        if !found_start { break }
+        let cur_v = start_v
+        while true {
+            let os = csr_off[cur_v].to_u64()
+            let oe = csr_off[cur_v + 1u64].to_u64()
+            let best_seg: u64 = 0u64
+            let best_nv: u64 = 0u64
+            let has_best = false
+            for sc in os..oe {
+                let cs = csr_seg[sc].to_u64()
+                if vis[cs] == vis_mark { continue }
+                let cnv = csr_nb[sc].to_u64()
+                if !has_best || cnv < best_nv {
+                    best_seg = cs; best_nv = cnv; has_best = true
+                }
+            }
+            if !has_best {
+                if cur_v != start_v {
+                    let pv_st = out.path_verts.len()
+                    let ps_st = out.path_segs.len()
+                    let ev = start_v
+                    while true {
+                        out.path_verts.push((v_off + ev).to_u32())
+                        let wn = walk_next[ev]
+                        if wn == 0u32 { break }
+                        out.path_segs.push((base + walk_seg[ev].to_u64()).to_u32())
+                        walk_next[ev] = 0u32; walk_seg[ev] = 0u32
+                        ev = (wn - 1u32).to_u64()
+                    }
+                    let sc_c = out.path_segs.len() - ps_st
+                    segs_emitted = segs_emitted + sc_c
+                    let cid = ft_stable_id_child(lid_prefix, 12u8, local_chains)
+                    local_chains = local_chains + 1u64
+                    open_inc = open_inc + 1u64
+                    out.paths.push(TopoPath {
+                        area_lo: 0u64, area_hi: 0i64, id: cid,
+                        vertex_offset: pv_st, segment_offset: ps_st,
+                        layer_index: li_u32, vertex_count: (out.path_verts.len() - pv_st).to_u32(),
+                        segment_count: sc_c.to_u32(), kind: 2u8, winding: 0i8,
+                    })
+                }
+                break
+            }
+            vis[best_seg] = vis_mark
+            walk_next[cur_v] = (best_nv + 1u64).to_u32()
+            walk_seg[cur_v] = best_seg.to_u32()
+            if walk_next[best_nv] != 0u32 {
+                let pv_st2 = out.path_verts.len()
+                let ps_st2 = out.path_segs.len()
+                let ev2 = best_nv
+                let area = i128_zero()
+                let fx: i64 = 0i64; let fy: i64 = 0i64
+                let px: i64 = 0i64; let py: i64 = 0i64
+                let first_pt = true
+                while true {
+                    out.path_verts.push((v_off + ev2).to_u32())
+                    let pp = rxy[ev2]
+                    let vx = (pp >> 32u64).to_u32().to_i32().to_i64()
+                    let vy = pp.to_u32().to_i32().to_i64()
+                    if first_pt {
+                        fx = vx; fy = vy; px = vx; py = vy; first_pt = false
+                    } else {
+                        area = i128_add(area, ft_cross_term(px, py, vx, vy))
+                        px = vx; py = vy
+                    }
+                    let wn2 = walk_next[ev2]
+                    if wn2 == 0u32 { break }
+                    out.path_segs.push((base + walk_seg[ev2].to_u64()).to_u32())
+                    walk_next[ev2] = 0u32; walk_seg[ev2] = 0u32
+                    ev2 = (wn2 - 1u32).to_u64()
+                    if ev2 == best_nv { break }
+                }
+                let pvc = out.path_verts.len() - pv_st2
+                let psc = out.path_segs.len() - ps_st2
+                segs_emitted = segs_emitted + psc
+                let w: i8 = 0i8
+                if pvc >= 3u64 {
+                    area = i128_add(area, ft_cross_term(px, py, fx, fy))
+                    w = ft_i128_sign(area)
+                } else {
+                    area = i128_zero()
+                }
+                let pid = ft_stable_id_child(lid_prefix, 7u8, local_loops)
+                local_loops = local_loops + 1u64
+                let pkind: u8 = if w == 0i8 { degen_inc = degen_inc + 1u64; 3u8 } else { 1u8 }
+                out.paths.push(TopoPath {
+                    area_lo: area.lo, area_hi: area.hi, id: pid,
+                    vertex_offset: pv_st2, segment_offset: ps_st2,
+                    layer_index: li_u32, vertex_count: pvc.to_u32(), segment_count: psc.to_u32(),
+                    kind: pkind, winding: w,
+                })
+                if best_nv == start_v { break }
+            }
+            cur_v = best_nv
+        }
+    }
+    out.layers.push(TopoLayer {
+        vertex_offset: v_off, vertex_count: nv.to_u32(),
+        path_offset: p_off, path_count: (out.paths.len() - p_off).to_u32(),
+    })
+    (0i32, open_inc, degen_inc, nm_inc)
+}
+
+@inline(never)
+@overflow(wrap)
+fn e32_topo_all(
+    seg_mut: [E2eSeg32], lo_mut: [u64], lc_mut: [u32], lids_v: [u64], layer_n: u64,
+    mut ht: [HtSlot32], mut ux: [i32], mut uy: [i32],
+    mut uord: [u32], mut uinv: [u32], mut adj0: [u32], mut adj1: [u32],
+    mut seg_ab: [u64], mut vis: [u8],
+    mut pk: [u64], mut pt: [u64],
+    mut csr_off: [u32], mut csr_cur: [u32], mut csr_seg: [u32], mut csr_nb: [u32], mut csr_ws: [u32],
+    mut vl: [E32Vlink],
+    init_stamp: u32, init_vis_gen: u8, mut out: TopoResult,
+) -> (i32, u32, u8) {
+    let cur_stamp = init_stamp
+    let cur_vis_gen = init_vis_gen
+    let open_total: u64 = 0u64
+    let degen_total: u64 = 0u64
+    let nm_total: u64 = 0u64
+    let base_prefix = fnv_u32_le(FNV_OFFSET, 1u32)
+
+    for li in 0u64..layer_n {
+        let base = lo_mut[li]; let cnt = lc_mut[li].to_u64()
+        let v_off = out.vertices.len(); let p_off = out.paths.len()
+        if cnt == 0u64 {
+            out.layers.push(TopoLayer { vertex_offset: v_off, vertex_count: 0u32, path_offset: p_off, path_count: 0u32 })
+            continue
+        }
+        let lid = lids_v[li]; let lid_prefix = fnv_u64_le(base_prefix, lid); let li_u32 = li.to_u32()
+        if cur_stamp >= 0xffff_fffeu32 { e32_reset_stamps(mut ht); cur_stamp = 1u32 } else { cur_stamp = cur_stamp + 1u32 }
+        let cap: u64 = 16u64; let target = cnt * 2u64 + cnt
+        while cap < target { cap = cap << 1u64 }
+        let mask = cap - 1u64
+
+        let cr = e32_cluster_layer(seg_mut, base, cnt, mask, cur_stamp, mut ht, mut ux, mut uy, mut seg_ab, mut vl)
+        let nv = cr.0; let min_x = cr.1; let max_x = cr.2; let min_y = cr.3; let max_y = cr.4
+        if nv == 0xffff_ffff_ffff_ffffu64 { return (-1i32, cur_stamp, cur_vis_gen) }
+        let pure_deg2 = nv == cnt && e32_all_deg2(vl, nv)
+        let x_span = (max_x.to_i64() - min_x.to_i64()).to_u64()
+        let y_span = (max_y.to_i64() - min_y.to_i64()).to_u64()
+        if !e32_pack_verts(mut uord, mut uinv, mut pk, mut pt, ux, uy, nv, min_x, min_y, x_span, y_span) {
+            for i in 0u64..nv { uord[i] = i.to_u32() }
+            e32_sort_verts_fallback(mut uord, ux, uy, nv)
+            for r in 0u64..nv {
+                let u = uord[r].to_u64()
+                uinv[u] = r.to_u32()
+                pk[r] = (ux[u].to_u32().to_u64() << 32u64) | uy[u].to_u32().to_u64()
+            }
+        }
+        if pure_deg2 {
+            let lim32: i32 = 1_000_000i32
+            let area64_safe = nv <= 2_000_000u64 &&
+                min_x >= -lim32 && max_x <= lim32 && min_y >= -lim32 && max_y <= lim32
+            let dinc = e32_topo_pure_layer(
+                lid_prefix, li_u32, base, cnt, nv, v_off, p_off, area64_safe,
+                ux, uy, uord, uinv, seg_ab, mut vl, pk, mut out,
+            )
+            if dinc == 0xffff_ffff_ffff_ffffu64 { return (-1i32, cur_stamp, cur_vis_gen) }
+            degen_total = degen_total + dinc
+        } else {
+            if cur_vis_gen == 255u8 {
+                std.slice.fill(mut vis, 0u8)
+                cur_vis_gen = 1u8
+            } else {
+                cur_vis_gen = cur_vis_gen + 1u8
+            }
+            // `seg_ab` is still in first-seen numbering here: the general path remaps it via `uinv`.
+            let gr = e32_topo_general_layer(
+                lid_prefix, li_u32, base, cnt, nv, v_off, p_off, cur_vis_gen,
+                ux, uy, uord, uinv, mut seg_ab,
+                mut adj1, mut csr_off, mut csr_cur, mut csr_seg, mut csr_nb,
+                mut adj0, mut csr_ws, mut vis, mut pk, mut out,
+            )
+            if gr.0 != 0i32 { return (gr.0, cur_stamp, cur_vis_gen) }
+            open_total = open_total + gr.1; degen_total = degen_total + gr.2; nm_total = nm_total + gr.3
+        }
+    }
+    out.open_chain_count = open_total; out.degen_loop_count = degen_total; out.non_manifold_count = nm_total
+    (0i32, cur_stamp, cur_vis_gen)
+}
+
+@overflow(wrap)
+pub fn e32_slice_to_topo(m: Mesh, s: Schedule, mut ws: E32Workspace, mut out: TopoResult) -> (i32, f64, f64, f64, u64, u64, u64, u64) needs { std.sys.Clock } {
+    // Returns (rc, p1_us, p2_us, topo_us, pair_count, raw_segs, kept, collapsed)
+    let t0 = std.perf.now_ns()
+    let tri_n = m.tri_ids.len(); let layer_n = s.layer_z.len(); let v_n = m.vertex_z.len()
+    if layer_n == 0u64 || tri_n == 0u64 || v_n == 0u64 { return (-1i32, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+    if s.layer_ids.len() != layer_n || m.tri_a.len() != tri_n || m.tri_b.len() != tri_n || m.tri_c.len() != tri_n {
+        return (-1i32, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64)
+    }
+    if m.vertex_x.len() != v_n || m.vertex_y.len() != v_n { return (-1i32, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+
+    let lz_v: [i64] = s.layer_z; let lids_v: [u64] = s.layer_ids
+    let vx_v: [f64] = m.vertex_x; let vy_v: [f64] = m.vertex_y; let vz_v: [f64] = m.vertex_z
+    let ta_v: [u32] = m.tri_a; let tb_v: [u32] = m.tri_b; let tc_v: [u32] = m.tri_c
+    let tids_v: [u64] = m.tri_ids
+
+    let prev_lz = lz_v[0]
+    if prev_lz < -MAX_PLANAR_UM || prev_lz > MAX_PLANAR_UM { return (-5i32, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+    for vli in 1u64..layer_n {
+        let cur_lz = lz_v[vli]
+        if cur_lz < -MAX_PLANAR_UM || cur_lz > MAX_PLANAR_UM || cur_lz <= prev_lz { return (-5i32, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+        prev_lz = cur_lz
+    }
+
+    let step: i64 = 0i64; let inv_step: f64 = 0.0
+    if layer_n >= 2u64 {
+        let d0 = lz_v[1] - lz_v[0]
+        if d0 > 0i64 {
+            let regular = true
+            for li in 2u64..layer_n { if (lz_v[li] - lz_v[li - 1u64]) != d0 { regular = false; break } }
+            if regular { step = d0; inv_step = 1.0 / d0.to_f64() }
+        }
+    }
+    let z0_l = lz_v[0]; let z0_f = z0_l.to_f64()
+    let z_last_l = lz_v[layer_n - 1u64]; let z_last_f = z_last_l.to_f64()
+    let z1_l = if layer_n >= 2u64 { lz_v[1] } else { z0_l }
+    let z1_f = z1_l.to_f64(); let step_f = step.to_f64()
+
+    fm1_ensure_u32_len(mut ws.tri_span, tri_n)
+    fm1_ensure_u64_len(mut ws.layer_diff, layer_n + 1u64)
+    fm1_ensure_u64_len(mut ws.layer_off, layer_n)
+    fm1_ensure_u64_len(mut ws.layer_cur, layer_n + 1u64)
+    fm1_ensure_u32_len(mut ws.layer_cnt, layer_n)
+
+    let ts_vec = std.mem.take(mut ws.tri_span)
+    let diff_vec = std.mem.take(mut ws.layer_diff)
+    let lo_vec = std.mem.take(mut ws.layer_off)
+    let cur_vec = std.mem.take(mut ws.layer_cur)
+    let lc_vec = std.mem.take(mut ws.layer_cnt)
+    let ts_mut: [u32] = std.Vec.view_of_mut(mut ts_vec)
+    let diff_mut: [u64] = std.Vec.view_of_mut(mut diff_vec)
+    let lo_mut: [u64] = std.Vec.view_of_mut(mut lo_vec)
+    let cur_mut: [u64] = std.Vec.view_of_mut(mut cur_vec)
+    let lc_mut: [u32] = std.Vec.view_of_mut(mut lc_vec)
+
+    let p1r = fm1_pass1_count(
+        vx_v, vy_v, vz_v, ta_v, tb_v, tc_v, tids_v, lz_v, v_n, tri_n, layer_n,
+        step, inv_step, z0_f, z1_l, z1_f, z_last_f, step_f, false, mut ts_mut, mut diff_mut,
+    )
+    if p1r.0 != 0i32 { return (p1r.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+    let seq_mesh = p1r.1
+
+    let running: u64 = 0u64; let pair_total: u64 = 0u64
+    for lk in 0u64..layer_n {
+        running = running + diff_mut[lk]
+        lo_mut[lk] = pair_total; cur_mut[lk] = pair_total
+        pair_total = pair_total + running
+    }
+
+    e32_ensure_seg_len(mut ws.seg_buf, pair_total)
+    let seg_vec = std.mem.take(mut ws.seg_buf)
+    let seg_mut: [E2eSeg32] = std.Vec.view_of_mut(mut seg_vec)
+    let t1 = std.perf.now_ns()
+
+    let p2r = e32_pass2_slice(
+        vx_v, vy_v, vz_v, ta_v, tb_v, tc_v, lz_v, ts_mut,
+        tri_n, layer_n, step, inv_step, z1_l, z1_f, z_last_f, step_f, seq_mesh,
+        mut cur_mut, mut seg_mut,
+    )
+    if p2r.0 != 0i32 { return (p2r.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+    let t2 = std.perf.now_ns()
+
+    let kept_total: u64 = 0u64; let max_cnt: u64 = 16u64
+    for li in 0u64..layer_n {
+        let c = cur_mut[li] - lo_mut[li]
+        lc_mut[li] = c.to_u32(); kept_total = kept_total + c
+        if c > max_cnt { max_cnt = c }
+    }
+
+    out.layers.clear(); out.vertices.clear(); out.paths.clear(); out.path_verts.clear(); out.path_segs.clear()
+    out.open_chain_count = 0u64; out.degen_loop_count = 0u64; out.non_manifold_count = 0u64
+    out.layers.reserve(layer_n); out.vertices.reserve(kept_total)
+    out.path_verts.reserve(kept_total); out.path_segs.reserve(kept_total)
+
+    let max_cap: u64 = 16u64; let target_max = max_cnt * 2u64 + max_cnt
+    while max_cap < target_max { max_cap = max_cap << 1u64 }
+    let max_pts = max_cnt * 2u64
+
+    e32_ensure_ht_len(mut ws.ht, max_cap)
+    e32_ensure_i32_len(mut ws.ux, max_pts)
+    e32_ensure_i32_len(mut ws.uy, max_pts)
+    fm1_ensure_u32_len(mut ws.uord, max_pts)
+    fm1_ensure_u32_len(mut ws.uinv, max_pts)
+    fm1_ensure_u32_len(mut ws.adj0, max_pts)
+    fm1_ensure_u32_len(mut ws.adj1, max_pts)
+    fm1_ensure_u64_len(mut ws.seg_ab, max_cnt)
+    fm1_ensure_u8_len(mut ws.vis, max_cnt)
+    fm1_ensure_u64_len(mut ws.pack_keys, max_pts)
+    fm1_ensure_u64_len(mut ws.pack_tmp, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_off, max_pts + 1u64)
+    fm1_ensure_u32_len(mut ws.csr_cur, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_seg, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_nb, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_ws, max_pts)
+    e32_ensure_vl_len(mut ws.vl, max_pts)
+
+    let ht_vec = std.mem.take(mut ws.ht)
+    let ux_vec = std.mem.take(mut ws.ux); let uy_vec = std.mem.take(mut ws.uy)
+    let uord_vec = std.mem.take(mut ws.uord); let uinv_vec = std.mem.take(mut ws.uinv)
+    let adj0_vec = std.mem.take(mut ws.adj0); let adj1_vec = std.mem.take(mut ws.adj1)
+    let seg_ab_vec = std.mem.take(mut ws.seg_ab)
+    let vis_vec = std.mem.take(mut ws.vis)
+    let pk_vec = std.mem.take(mut ws.pack_keys); let pt_vec = std.mem.take(mut ws.pack_tmp)
+    let csr_off_vec = std.mem.take(mut ws.csr_off)
+    let csr_cur_vec = std.mem.take(mut ws.csr_cur)
+    let csr_seg_vec = std.mem.take(mut ws.csr_seg)
+    let csr_nb_vec = std.mem.take(mut ws.csr_nb)
+    let csr_ws_vec = std.mem.take(mut ws.csr_ws)
+    let vl_vec = std.mem.take(mut ws.vl)
+
+    let ht: [HtSlot32] = std.Vec.view_of_mut(mut ht_vec)
+    let ux: [i32] = std.Vec.view_of_mut(mut ux_vec); let uy: [i32] = std.Vec.view_of_mut(mut uy_vec)
+    let uord: [u32] = std.Vec.view_of_mut(mut uord_vec); let uinv: [u32] = std.Vec.view_of_mut(mut uinv_vec)
+    let adj0: [u32] = std.Vec.view_of_mut(mut adj0_vec); let adj1: [u32] = std.Vec.view_of_mut(mut adj1_vec)
+    let seg_ab: [u64] = std.Vec.view_of_mut(mut seg_ab_vec)
+    let vis: [u8] = std.Vec.view_of_mut(mut vis_vec)
+    let pk: [u64] = std.Vec.view_of_mut(mut pk_vec); let pt: [u64] = std.Vec.view_of_mut(mut pt_vec)
+    let csr_off: [u32] = std.Vec.view_of_mut(mut csr_off_vec)
+    let csr_cur: [u32] = std.Vec.view_of_mut(mut csr_cur_vec)
+    let csr_seg: [u32] = std.Vec.view_of_mut(mut csr_seg_vec)
+    let csr_nb: [u32] = std.Vec.view_of_mut(mut csr_nb_vec)
+    let csr_ws: [u32] = std.Vec.view_of_mut(mut csr_ws_vec)
+    let vl: [E32Vlink] = std.Vec.view_of_mut(mut vl_vec)
+
+    let tr = e32_topo_all(
+        seg_mut, lo_mut, lc_mut, lids_v, layer_n,
+        mut ht, mut ux, mut uy, mut uord, mut uinv, mut adj0, mut adj1,
+        mut seg_ab, mut vis, mut pk, mut pt,
+        mut csr_off, mut csr_cur, mut csr_seg, mut csr_nb, mut csr_ws, mut vl,
+        ws.stamp, ws.vis_gen, mut out,
+    )
+    if tr.0 != 0i32 { return (tr.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0u64) }
+    let t3 = std.perf.now_ns()
+
+    ws.stamp = tr.1
+    ws.vis_gen = tr.2
+    ws.tri_span = move ts_vec; ws.layer_diff = move diff_vec; ws.layer_off = move lo_vec
+    ws.layer_cur = move cur_vec; ws.layer_cnt = move lc_vec; ws.seg_buf = move seg_vec
+    ws.ht = move ht_vec; ws.ux = move ux_vec; ws.uy = move uy_vec
+    ws.uord = move uord_vec; ws.uinv = move uinv_vec; ws.adj0 = move adj0_vec; ws.adj1 = move adj1_vec
+    ws.seg_ab = move seg_ab_vec; ws.vis = move vis_vec
+    ws.pack_keys = move pk_vec; ws.pack_tmp = move pt_vec
+    ws.csr_off = move csr_off_vec; ws.csr_cur = move csr_cur_vec
+    ws.csr_seg = move csr_seg_vec; ws.csr_nb = move csr_nb_vec; ws.csr_ws = move csr_ws_vec
+    ws.vl = move vl_vec
+
+    (
+        0i32,
+        (t1 - t0).to_f64() / 1000.0,
+        (t2 - t1).to_f64() / 1000.0,
+        (t3 - t2).to_f64() / 1000.0,
+        pair_total, p2r.1, kept_total, p2r.2,
+    )
+}

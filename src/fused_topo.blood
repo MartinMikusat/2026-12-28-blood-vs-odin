@@ -1,0 +1,1330 @@
+namespace blood_slice
+
+// === O(N) Hash-Clustered M2 Topology Reconstruct — Wave 2 (1T, bit-exact topo_hash) ===
+//
+// Wave 2 fixes driven directly by Wave 1 `blood profile --sample`:
+// 1. `ft_ht_insert` was 12.3% of TOTAL program wall time (11-arg un-inlined call +
+//    4 separate random cache-line lookups per probe: ht_stamp, ht_x, ht_y, ht_val).
+//    Wave 2 packs `{ x: i64, y: i64, val: u32, stamp: u32 }` into ONE 24-byte `HtSlot`
+//    and inlines the probe loop directly inside `fused_topology_reconstruct`!
+// 2. Exploits sorted `(x0, y0)` order from M1 `snap`: reuses `va` immediately when
+//    consecutive segments share `(x0, y0)` (cuts endpoint-A hash probes ~2x!).
+// 3. Flattened `@inline(always)` `ft_stable_id_child` (eliminates nested fnv_u8 calls).
+// 4. Keeps the non-degree-2 fallback `@cold` so hot loops stay compact & spill-free.
+//
+// Wave 3 (vertex sort was 8.7% of TOTAL wall time, 561 insns + 39 CHECKED indexes):
+// 5. `ft_cluster_layer` now also returns the `(min_x, max_x, min_y, max_y)` bounding
+//    box of the unique vertices in 4 registers (free, tracked while inserting), so the
+//    packed sort needs no extra span pass.
+// 6. `ft_sort_verts` random-gather quicksort is replaced on the hot path by
+//    `ft_pack_verts`: a division-free 1024-bucket MSB radix scatter over
+//    `(x-min_x, y-min_y, u)` packed in one `u64`, with each bucket sorted in place
+//    comparing only `key >> 24` (zero gathers into `ux`/`uy`). Both `uord` and `uinv`
+//    are filled in ONE final loop with no `tmp -> keys` copy-back. The quicksort stays
+//    as the `@cold` fallback for layers outside the 40-bit packing window.
+//    Wave 7: `ft_pack_verts` gained a 256-bucket path for `64 <= nv < 512` (1 KiB of
+//    counters + 256 prefix-sum steps instead of 4 KiB + 1024), and the redundant
+//    per-vertex `xk/yk > 1_048_575` window test inside the pack loop is gone — the
+//    entry `x_span/y_span` check plus the caller's `[min_x, max_x]` guarantee make it
+//    unreachable.
+// 7. Hash table target is `3 * cnt` (rounded up to a power of two) instead of `4 * cnt`:
+//    a layer has at most `2 * cnt` unique vertices, so termination is still guaranteed
+//    while the table fits L1D much better.
+
+@derive(Copy)
+pub struct HtSlot {
+    pub x: i64,
+    pub y: i64,
+    pub val: u32,
+    pub stamp: u32,
+}
+
+// XOR vertex links for the pure degree-2 contour walk: for a degree-2 vertex
+// with neighbours (n0, n1) on segments (s0, s1), `nb = n0 ^ n1` and
+// `sg = s0 ^ s1`, so the walk steps with `next = nb ^ prev` and
+// `seg = sg ^ prev_seg` (one dependent load per vertex). `first` is the lowest
+// incident segment id, or `0xffff_ffff` once visited.
+@derive(Copy)
+pub struct FtVlink {
+    pub nb: u32,
+    pub sg: u32,
+    pub first: u32,
+    pub deg: u32,
+}
+
+pub struct FusedTopoWorkspace {
+    pub ht: Vec<HtSlot>,
+    pub stamp: u32,
+    pub ux: Vec<i64>,
+    pub uy: Vec<i64>,
+    pub uord: Vec<u32>,
+    pub uinv: Vec<u32>,
+    pub adj0: Vec<u32>,
+    pub adj1: Vec<u32>,
+    pub seg_ab: Vec<u64>,
+    pub vis: Vec<u8>,
+    pub vis_gen: u8,
+    pub pack_keys: Vec<u64>,
+    pub pack_tmp: Vec<u64>,
+    pub csr_off: Vec<u32>,
+    pub csr_cur: Vec<u32>,
+    pub csr_seg: Vec<u32>,
+    pub csr_nb: Vec<u32>,
+    pub csr_ws: Vec<u32>,
+    pub vl: Vec<FtVlink>,
+}
+
+pub fn FusedTopoWorkspace.new() -> FusedTopoWorkspace {
+    FusedTopoWorkspace {
+        ht: Vec.new<HtSlot>(),
+        stamp: 0u32,
+        ux: Vec.new<i64>(),
+        uy: Vec.new<i64>(),
+        uord: Vec.new<u32>(),
+        uinv: Vec.new<u32>(),
+        adj0: Vec.new<u32>(),
+        adj1: Vec.new<u32>(),
+        seg_ab: Vec.new<u64>(),
+        vis: Vec.new<u8>(),
+        vis_gen: 0u8,
+        pack_keys: Vec.new<u64>(),
+        pack_tmp: Vec.new<u64>(),
+        csr_off: Vec.new<u32>(),
+        csr_cur: Vec.new<u32>(),
+        csr_seg: Vec.new<u32>(),
+        csr_nb: Vec.new<u32>(),
+        csr_ws: Vec.new<u32>(),
+        vl: Vec.new<FtVlink>(),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn ft_xy_hash(x: i64, y: i64) -> u64 {
+    let h = x.to_u64() * 0x9e37_79b9_7f4a_7c15u64
+    h = h ^ (y.to_u64() * 0xbf58_476d_1ce4_e5b9u64)
+    h = h ^ (h >> 30u64)
+    h = h * 0xbf58_476d_1ce4_e5b9u64
+    h ^ (h >> 27u64)
+}
+
+const FT_FNV_P5: u64 = 0x0caee32a7d4f6a63u64
+
+@inline(always)
+@overflow(wrap)
+fn ft_stable_id_child(lid_prefix: u64, kind: u8, local_id: u64) -> u64 {
+    let p: u64 = 1099511628211u64
+    let h = (lid_prefix ^ kind.to_u64()) * p
+    if local_id < 16_777_216u64 {
+        h = (h ^ (local_id & 0xffu64)) * p
+        h = (h ^ ((local_id >> 8u64) & 0xffu64)) * p
+        h = (h ^ ((local_id >> 16u64) & 0xffu64)) * p
+        h = h * FT_FNV_P5
+        if h == 0u64 { return 1u64 }
+        return h
+    }
+    h = (h ^ (local_id & 0xffu64)) * p
+    h = (h ^ ((local_id >> 8u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 16u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 24u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 32u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 40u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 48u64) & 0xffu64)) * p
+    h = (h ^ ((local_id >> 56u64) & 0xffu64)) * p
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@inline(always)
+@overflow(wrap)
+fn ft_cross_term(ax: i64, ay: i64, bx: i64, by: i64) -> I128 {
+    let lim: i64 = 1_000_000_000i64
+    if ax >= -lim && ax <= lim && ay >= -lim && ay <= lim &&
+       bx >= -lim && bx <= lim && by >= -lim && by <= lim {
+        return i128_from_i64(ax * by - ay * bx)
+    }
+    i128_sub(i128_mul_i64(ax, by), i128_mul_i64(ay, bx))
+}
+
+@inline(always)
+fn ft_i128_sign(a: I128) -> i8 {
+    if a.hi < 0i64 { return -1i8 }
+    if a.hi > 0i64 { return 1i8 }
+    if a.lo != 0u64 { return 1i8 }
+    0i8
+}
+
+@cold
+fn ft_ensure_tv_len(mut v: Vec<TopoVertex>, n: u64) {
+    if v.len() < n {
+        let z = TopoVertex { id: 0u64, x: 0i64, y: 0i64, layer_index: 0u32, degree: 0u32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn ft_ensure_ht(mut ht: Vec<HtSlot>, cap: u64) {
+    if ht.len() < cap {
+        let z = HtSlot { x: 0i64, y: 0i64, val: 0u32, stamp: 0u32 }
+        let need = cap - ht.len()
+        ht.reserve(need)
+        for _ in 0u64..need { ht.push(z) }
+    }
+}
+
+@cold
+fn ft_ensure_vl_len(mut v: Vec<FtVlink>, n: u64) {
+    if v.len() < n {
+        let z = FtVlink { nb: 0u32, sg: 0u32, first: 0u32, deg: 0u32 }
+        let need = n - v.len()
+        v.reserve(need)
+        for _ in 0u64..need { v.push(z) }
+    }
+}
+
+@cold
+fn ft_reset_stamps(mut ht: [HtSlot]) {
+    let z = HtSlot { x: 0i64, y: 0i64, val: 0u32, stamp: 0u32 }
+    std.slice.fill(mut ht, z)
+}
+
+@cold
+@overflow(wrap)
+fn ft_sort_verts(mut ord: [u32], ux: [i64], uy: [i64], n: u64) {
+    if n <= 1u64 { return }
+    // Quick linear check: sorted (x0, y0) makes unique vertices nearly sorted!
+    let sorted = true
+    let px0 = ux[ord[0].to_u64()]
+    let py0 = uy[ord[0].to_u64()]
+    for i in 1u64..n {
+        let u = ord[i].to_u64()
+        let x = ux[u]; let y = uy[u]
+        if x < px0 || (x == px0 && y < py0) { sorted = false; break }
+        px0 = x; py0 = y
+    }
+    if sorted { return }
+
+    let st_lo: [u64; 64] = [0u64; 64]
+    let st_hi: [u64; 64] = [0u64; 64]
+    let sp: u64 = 1u64
+    st_lo[0] = 0u64
+    st_hi[0] = n
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        while (hi - lo) > 16u64 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1u64
+            let a = ord[lo].to_u64(); let b = ord[mid].to_u64(); let c = ord[last].to_u64()
+            if ux[b] < ux[a] || (ux[b] == ux[a] && uy[b] < uy[a]) {
+                let t = ord[mid]; ord[mid] = ord[lo]; ord[lo] = t
+                a = ord[lo].to_u64(); b = ord[mid].to_u64()
+            }
+            if ux[c] < ux[a] || (ux[c] == ux[a] && uy[c] < uy[a]) {
+                let t = ord[last]; ord[last] = ord[lo]; ord[lo] = t
+                a = ord[lo].to_u64(); c = ord[last].to_u64()
+            }
+            if ux[c] < ux[b] || (ux[c] == ux[b] && uy[c] < uy[b]) {
+                let t = ord[last]; ord[last] = ord[mid]; ord[mid] = t
+                b = ord[mid].to_u64()
+            }
+            let px = ux[b]; let py = uy[b]
+            let i = lo; let j = last
+            let done_empty = false
+            while true {
+                while true {
+                    let ui = ord[i].to_u64()
+                    if ux[ui] < px || (ux[ui] == px && uy[ui] < py) { i = i + 1u64 } else { break }
+                }
+                while true {
+                    let uj = ord[j].to_u64()
+                    if px < ux[uj] || (px == ux[uj] && py < uy[uj]) {
+                        if j == 0u64 { break }
+                        j = j - 1u64
+                    } else { break }
+                }
+                if i <= j {
+                    let t = ord[i]; ord[i] = ord[j]; ord[j] = t
+                    i = i + 1u64
+                    if j == 0u64 { done_empty = true; break }
+                    j = j - 1u64
+                } else { break }
+            }
+            if done_empty { lo = i; continue }
+            let l_lo = lo; let l_hi = j + 1u64
+            let r_lo = i; let r_hi = hi
+            let lsz = if l_hi > l_lo { l_hi - l_lo } else { 0u64 }
+            let rsz = if r_hi > r_lo { r_hi - r_lo } else { 0u64 }
+            if lsz < rsz {
+                if rsz > 1u64 { st_lo[sp] = r_lo; st_hi[sp] = r_hi; sp = sp + 1u64 }
+                lo = l_lo; hi = l_hi
+            } else {
+                if lsz > 1u64 { st_lo[sp] = l_lo; st_hi[sp] = l_hi; sp = sp + 1u64 }
+                lo = r_lo; hi = r_hi
+            }
+        }
+        if hi > lo + 1u64 {
+            for a in (lo + 1u64)..hi {
+                let kv = ord[a]
+                let ku = kv.to_u64()
+                let kx = ux[ku]; let ky = uy[ku]
+                let b = a
+                while b > lo {
+                    let pu = ord[b - 1u64].to_u64()
+                    if kx < ux[pu] || (kx == ux[pu] && ky < uy[pu]) {
+                        ord[b] = ord[b - 1u64]
+                        b = b - 1u64
+                    } else { break }
+                }
+                ord[b] = kv
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn ft_qsort_u64_keys(mut arr: [u64], lo_in: u64, hi_in: u64) {
+    let st_lo: [u64; 32] = [0u64; 32]
+    let st_hi: [u64; 32] = [0u64; 32]
+    let sp: u64 = 1u64
+    st_lo[0] = lo_in
+    st_hi[0] = hi_in
+    while sp > 0u64 {
+        sp = sp - 1u64
+        let lo = st_lo[sp]
+        let hi = st_hi[sp]
+        while (hi - lo) > 16u64 {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let last = hi - 1u64
+            if arr[mid] < arr[lo] { let t = arr[mid]; arr[mid] = arr[lo]; arr[lo] = t }
+            if arr[last] < arr[lo] { let t = arr[last]; arr[last] = arr[lo]; arr[lo] = t }
+            if arr[last] < arr[mid] { let t = arr[last]; arr[last] = arr[mid]; arr[mid] = t }
+            let piv = arr[mid]
+            let i = lo; let j = last
+            let done_empty = false
+            while true {
+                while arr[i] < piv { i = i + 1u64 }
+                while piv < arr[j] {
+                    if j == 0u64 { break }
+                    j = j - 1u64
+                }
+                if i <= j {
+                    let t = arr[i]; arr[i] = arr[j]; arr[j] = t
+                    i = i + 1u64
+                    if j == 0u64 { done_empty = true; break }
+                    j = j - 1u64
+                } else { break }
+            }
+            if done_empty { lo = i; continue }
+            let l_lo = lo; let l_hi = j + 1u64
+            let r_lo = i; let r_hi = hi
+            let lsz = if l_hi > l_lo { l_hi - l_lo } else { 0u64 }
+            let rsz = if r_hi > r_lo { r_hi - r_lo } else { 0u64 }
+            if lsz < rsz {
+                if rsz > 1u64 { st_lo[sp] = r_lo; st_hi[sp] = r_hi; sp = sp + 1u64 }
+                lo = l_lo; hi = l_hi
+            } else {
+                if lsz > 1u64 { st_lo[sp] = l_lo; st_hi[sp] = l_hi; sp = sp + 1u64 }
+                lo = r_lo; hi = r_hi
+            }
+        }
+        if hi > lo + 1u64 {
+            for a in (lo + 1u64)..hi {
+                let kv = arr[a]
+                let b = a
+                while b > lo && kv < arr[b - 1u64] {
+                    arr[b] = arr[b - 1u64]
+                    b = b - 1u64
+                }
+                arr[b] = kv
+            }
+        }
+    }
+}
+
+// Packed `(x, y)` decoded from a sort key `(x - min_x) << 44 | (y - min_y) << 24 | id`.
+// Only stored into `keys` when every coordinate fits the caller's i32 window.
+@inline(always)
+@overflow(wrap)
+fn ft_key_xy(key: u64, min_x: i64, min_y: i64) -> u64 {
+    let x = min_x + (key >> 44u64).to_i64()
+    let y = min_y + ((key >> 24u64) & 0x000f_ffffu64).to_i64()
+    (x.to_i32().to_u32().to_u64() << 32u64) | y.to_i32().to_u32().to_u64()
+}
+
+// === Packed 40-bit (x, y | u) MSB radix scatter — 1024 buckets, division-free ===
+// Sorts the unique vertices of one layer ascending by `(x, y)` (ties by original
+// vertex id, which cannot occur since `(x, y)` are unique per layer) without ANY
+// random gathers into `ux`/`uy`: the scatter reads `keys` sequentially and the
+// per-bucket order is decided from `key >> 24` alone. Returns `false` when the
+// layer does not fit the 40-bit packing window (caller falls back to quicksort).
+@overflow(wrap)
+fn ft_pack_verts(
+    mut uord: [u32], mut uinv: [u32], mut keys: [u64], mut tmp: [u64],
+    ux: [i64], uy: [i64], nv: u64, min_x: i64, min_y: i64, x_span: u64, y_span: u64,
+) -> bool {
+    if nv == 0u64 { return true }
+    if nv > 16_777_215u64 { return false }
+    if x_span > 1_048_575u64 || y_span > 1_048_575u64 { return false }
+    if keys.len() < nv || tmp.len() < nv { return false }
+    if uord.len() < nv || uinv.len() < nv { return false }
+    if ux.len() < nv || uy.len() < nv { return false }
+
+    // `x_span <= 1_048_575 && y_span <= 1_048_575` at entry means every `ux[i]`
+    // (written by `ft_cluster_layer` / `e2e_cluster_layer`) already satisfies
+    // `min_x <= ux[i] <= min_x + x_span`, i.e. `0 <= xk <= 2^20 - 1` (same for y),
+    // so the pack loop needs no per-vertex window test -> one branch per vertex less.
+    // When every coordinate also fits the caller's i32 window, `keys[r]` ends up
+    // holding the packed `(x, y)` of rank `r`, decoded from the sorted key itself
+    // instead of gathering `ux` / `uy` through `uord` at the caller.
+    let xy_safe = min_x >= -2_000_000_000i64 && min_x <= 2_000_000_000i64 - x_span.to_i64() &&
+                  min_y >= -2_000_000_000i64 && min_y <= 2_000_000_000i64 - y_span.to_i64()
+    for i in 0u64..nv {
+        let xk = (ux[i] - min_x).to_u64()
+        let yk = (uy[i] - min_y).to_u64()
+        keys[i] = (xk << 44u64) | (yk << 24u64) | i
+    }
+
+    // Fast path for tiny layers: skip zero-initializing 4 KB of bucket counters.
+    if nv < 64u64 {
+        for a in 1u64..nv {
+            let kv = keys[a]
+            let kk = kv >> 24u64
+            let j = a
+            while j > 0u64 && (keys[j - 1u64] >> 24u64) > kk {
+                keys[j] = keys[j - 1u64]
+                j = j - 1u64
+            }
+            keys[j] = kv
+        }
+        for r in 0u64..nv {
+            let key = keys[r]
+            let u = (key & 0x00ff_ffffu64).to_u32()
+            uord[r] = u
+            uinv[u.to_u64()] = r.to_u32()
+            if xy_safe {
+                keys[r] = ft_key_xy(key, min_x, min_y)
+            }
+        }
+        return true
+    }
+
+    // Bit length of the 40-bit `(x, y)` span picks the bucket shift in 1 instruction.
+    let span40 = (x_span << 20u64) | y_span
+    let sig: u64 = if span40 == 0u64 { 0u64 } else { 64u64 - std.u64.leading_zeros(span40) }
+
+    // Mid-size layers (64 <= nv < 512): a 256-bucket scatter only zeroes 1 KiB of
+    // counters and runs 256 prefix-sum + 256 bucket steps instead of 4 KiB / 1024.
+    // Same packed key layout, same in-place per-bucket ordering -> bit-exact result.
+    if nv < 512u64 {
+        let sh8 = if sig > 8u64 { sig - 8u64 } else { 0u64 }
+        let shift8 = 24u64 + sh8
+
+        let bcnt8: [u32; 256] = [0u32; 256]
+        for i in 0u64..nv {
+            let b = (keys[i] >> shift8) & 255u64
+            bcnt8[b] = bcnt8[b] + 1u32
+        }
+        // Counts become bucket starts in place, then scatter cursors; after the
+        // scatter `bcnt8[b]` is bucket `b`'s end, so no second counter array.
+        let acc8: u32 = 0u32
+        for b in 0u64..256u64 {
+            let c8 = bcnt8[b]
+            bcnt8[b] = acc8
+            acc8 = acc8 + c8
+        }
+        for i in 0u64..nv {
+            let k = keys[i]
+            let b = (k >> shift8) & 255u64
+            let p = bcnt8[b].to_u64()
+            tmp[p] = k
+            bcnt8[b] = bcnt8[b] + 1u32
+        }
+
+        let lo_b8: u64 = 0u64
+        for b in 0u64..256u64 {
+            let hi_b8 = bcnt8[b].to_u64()
+            let m = hi_b8 - lo_b8
+            if m > 1u64 {
+                if m <= 24u64 {
+                    for a in (lo_b8 + 1u64)..hi_b8 {
+                        let kv = tmp[a]
+                        let kk = kv >> 24u64
+                        let j = a
+                        while j > lo_b8 && (tmp[j - 1u64] >> 24u64) > kk {
+                            tmp[j] = tmp[j - 1u64]
+                            j = j - 1u64
+                        }
+                        tmp[j] = kv
+                    }
+                } else {
+                    ft_qsort_u64_keys(mut tmp, lo_b8, hi_b8)
+                }
+            }
+            lo_b8 = hi_b8
+        }
+        for r in 0u64..nv {
+            let key = tmp[r]
+            let u = (key & 0x00ff_ffffu64).to_u32()
+            uord[r] = u
+            uinv[u.to_u64()] = r.to_u32()
+            if xy_safe {
+                keys[r] = ft_key_xy(key, min_x, min_y)
+            }
+        }
+        return true
+    }
+
+    let sh = if sig > 10u64 { sig - 10u64 } else { 0u64 }
+    let shift = 24u64 + sh
+
+    let bcnt: [u32; 1024] = [0u32; 1024]
+    for i in 0u64..nv {
+        let b = (keys[i] >> shift) & 1023u64
+        bcnt[b] = bcnt[b] + 1u32
+    }
+    // Counts become bucket starts in place, then scatter cursors; after the
+    // scatter `bcnt[b]` is bucket `b`'s end, so no second counter array.
+    let acc: u32 = 0u32
+    for b in 0u64..1024u64 {
+        let c = bcnt[b]
+        bcnt[b] = acc
+        acc = acc + c
+    }
+    for i in 0u64..nv {
+        let k = keys[i]
+        let b = (k >> shift) & 1023u64
+        let p = bcnt[b].to_u64()
+        tmp[p] = k
+        bcnt[b] = bcnt[b] + 1u32
+    }
+
+    // Sort every bucket in place inside `tmp` (no `tmp -> keys` copy back).
+    let lo_b: u64 = 0u64
+    for b in 0u64..1024u64 {
+        let hi_b = bcnt[b].to_u64()
+        let m = hi_b - lo_b
+        if m > 1u64 {
+            if m <= 24u64 {
+                for a in (lo_b + 1u64)..hi_b {
+                    let kv = tmp[a]
+                    let kk = kv >> 24u64
+                    let j = a
+                    while j > lo_b && (tmp[j - 1u64] >> 24u64) > kk {
+                        tmp[j] = tmp[j - 1u64]
+                        j = j - 1u64
+                    }
+                    tmp[j] = kv
+                }
+            } else {
+                ft_qsort_u64_keys(mut tmp, lo_b, hi_b)
+            }
+        }
+        lo_b = hi_b
+    }
+    for r in 0u64..nv {
+        let key = tmp[r]
+        let u = (key & 0x00ff_ffffu64).to_u32()
+        uord[r] = u
+        uinv[u.to_u64()] = r.to_u32()
+        if xy_safe {
+            keys[r] = ft_key_xy(key, min_x, min_y)
+        }
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn ft_vid4(lid_prefix: u64, base_vi: u64) -> (u64, u64, u64, u64) {
+    let p: u64 = 1099511628211u64
+    let seed = (lid_prefix ^ 11u64) * p
+    let v0 = base_vi; let v1 = base_vi + 1u64; let v2 = base_vi + 2u64; let v3 = base_vi + 3u64
+    if v3 < 16_777_216u64 {
+        let h0 = (seed ^ (v0 & 0xffu64)) * p; let h1 = (seed ^ (v1 & 0xffu64)) * p
+        let h2 = (seed ^ (v2 & 0xffu64)) * p; let h3 = (seed ^ (v3 & 0xffu64)) * p
+        h0 = (h0 ^ ((v0 >> 8u64) & 0xffu64)) * p; h1 = (h1 ^ ((v1 >> 8u64) & 0xffu64)) * p
+        h2 = (h2 ^ ((v2 >> 8u64) & 0xffu64)) * p; h3 = (h3 ^ ((v3 >> 8u64) & 0xffu64)) * p
+        h0 = (h0 ^ ((v0 >> 16u64) & 0xffu64)) * p; h1 = (h1 ^ ((v1 >> 16u64) & 0xffu64)) * p
+        h2 = (h2 ^ ((v2 >> 16u64) & 0xffu64)) * p; h3 = (h3 ^ ((v3 >> 16u64) & 0xffu64)) * p
+        h0 = h0 * FT_FNV_P5; h1 = h1 * FT_FNV_P5; h2 = h2 * FT_FNV_P5; h3 = h3 * FT_FNV_P5
+        return (
+            if h0 == 0u64 { 1u64 } else { h0 },
+            if h1 == 0u64 { 1u64 } else { h1 },
+            if h2 == 0u64 { 1u64 } else { h2 },
+            if h3 == 0u64 { 1u64 } else { h3 },
+        )
+    }
+    (
+        ft_stable_id_child(lid_prefix, 11u8, v0),
+        ft_stable_id_child(lid_prefix, 11u8, v1),
+        ft_stable_id_child(lid_prefix, 11u8, v2),
+        ft_stable_id_child(lid_prefix, 11u8, v3),
+    )
+}
+
+@cold
+@overflow(wrap)
+fn ft_topo_general_layer(
+    lid_prefix: u64, li_u32: u32, base: u64, cnt: u64, nv: u64,
+    v_off: u64, p_off: u64, vis_mark: u8,
+    seg_ids: [u64],
+    ux: [i64], uy: [i64], uord: [u32], uinv: [u32],
+    mut seg_ab: [u64],
+    mut deg: [u32], mut csr_off: [u32], mut csr_cur: [u32],
+    mut csr_seg: [u32], mut csr_nb: [u32],
+    mut walk_next: [u32], mut walk_seg: [u32], mut vis: [u8],
+    mut out: TopoResult,
+) -> (i32, u64, u64, u64) {
+    let e2 = cnt * 2u64
+    if nv > uinv.len() || nv + 1u64 > csr_off.len() || nv > csr_cur.len() ||
+       nv > deg.len() || nv > walk_next.len() || nv > walk_seg.len() ||
+       e2 > csr_seg.len() || e2 > csr_nb.len() || cnt > seg_ab.len() ||
+       cnt > vis.len() || nv > uord.len() ||
+       nv > ux.len() || nv > uy.len() || base + cnt > seg_ids.len() {
+        return (-1i32, 0u64, 0u64, 0u64)
+    }
+    for vi in 0u64..nv {
+        deg[vi] = 0u32
+        walk_next[vi] = 0u32
+        walk_seg[vi] = 0u32
+    }
+    for k in 0u64..cnt {
+        let ab = seg_ab[k]
+        let va = uinv[ab >> 32u64].to_u64()
+        let vb = uinv[ab & 0xffff_ffffu64].to_u64()
+        seg_ab[k] = (va << 32u64) | vb
+        deg[va] = deg[va] + 1u32
+        deg[vb] = deg[vb] + 1u32
+    }
+    let acc: u32 = 0u32
+    let nm_inc: u64 = 0u64
+    for vi in 0u64..nv {
+        csr_off[vi] = acc
+        csr_cur[vi] = acc
+        let d = deg[vi]
+        if d > 2u32 { nm_inc = nm_inc + 1u64 }
+        acc = acc + d
+        let old = uord[vi].to_u64()
+        out.vertices.push(TopoVertex {
+            id: ft_stable_id_child(lid_prefix, 11u8, vi),
+            x: ux[old], y: uy[old], layer_index: li_u32, degree: d,
+        })
+    }
+    csr_off[nv] = acc
+    for k in 0u64..cnt {
+        let ab = seg_ab[k]
+        let va = ab >> 32u64
+        let vb = ab & 0xffff_ffffu64
+        let ku = k.to_u32()
+        let p = csr_cur[va].to_u64()
+        csr_seg[p] = ku; csr_nb[p] = vb.to_u32(); csr_cur[va] = (p + 1u64).to_u32()
+        let q = csr_cur[vb].to_u64()
+        csr_seg[q] = ku; csr_nb[q] = va.to_u32(); csr_cur[vb] = (q + 1u64).to_u32()
+    }
+    // Note: in `m2_topology_reconstruct`, ties on neighbor rank `cnv` break by ascending
+    // `(seg_ids[base + k], endpoint)`. Compare `(cnv, seg_id)` explicitly so exact
+    // `topo_hash` parity holds even if `seg_ids` are not strictly monotonic in `k`.
+    let open_inc: u64 = 0u64
+    let degen_inc: u64 = 0u64
+    let segs_emitted: u64 = 0u64
+    let local_loops: u64 = 0u64
+    let local_chains: u64 = 0u64
+    let cursor0: u64 = 0u64
+    let cursor1: u64 = 0u64
+    while segs_emitted < cnt {
+        let start_v: u64 = 0u64
+        let found_start = false
+        while cursor0 < nv {
+            if deg[cursor0] == 1u32 {
+                let s0 = csr_seg[csr_off[cursor0].to_u64()].to_u64()
+                if vis[s0] != vis_mark {
+                    start_v = cursor0; found_start = true; break
+                }
+            }
+            cursor0 = cursor0 + 1u64
+        }
+        if !found_start {
+            while cursor1 < nv {
+                let os = csr_off[cursor1].to_u64()
+                let oe = csr_off[cursor1 + 1u64].to_u64()
+                let has_u = false
+                for sc in os..oe {
+                    if vis[csr_seg[sc].to_u64()] != vis_mark { has_u = true; break }
+                }
+                if has_u { start_v = cursor1; found_start = true; break }
+                cursor1 = cursor1 + 1u64
+            }
+        }
+        if !found_start { break }
+        let cur_v = start_v
+        while true {
+            let os = csr_off[cur_v].to_u64()
+            let oe = csr_off[cur_v + 1u64].to_u64()
+            let best_seg: u64 = 0u64
+            let best_nv: u64 = 0u64
+            let best_sid: u64 = 0u64
+            let has_best = false
+            for sc in os..oe {
+                let cs = csr_seg[sc].to_u64()
+                if vis[cs] == vis_mark { continue }
+                let cnv = csr_nb[sc].to_u64()
+                let csid = seg_ids[base + cs]
+                if !has_best || cnv < best_nv || (cnv == best_nv && csid < best_sid) {
+                    best_seg = cs; best_nv = cnv; best_sid = csid; has_best = true
+                }
+            }
+            if !has_best {
+                if cur_v != start_v {
+                    let pv_st = out.path_verts.len()
+                    let ps_st = out.path_segs.len()
+                    let ev = start_v
+                    while true {
+                        out.path_verts.push((v_off + ev).to_u32())
+                        let wn = walk_next[ev]
+                        if wn == 0u32 { break }
+                        out.path_segs.push((base + walk_seg[ev].to_u64()).to_u32())
+                        walk_next[ev] = 0u32; walk_seg[ev] = 0u32
+                        ev = (wn - 1u32).to_u64()
+                    }
+                    let sc_c = out.path_segs.len() - ps_st
+                    segs_emitted = segs_emitted + sc_c
+                    let cid = ft_stable_id_child(lid_prefix, 12u8, local_chains)
+                    local_chains = local_chains + 1u64
+                    open_inc = open_inc + 1u64
+                    out.paths.push(TopoPath {
+                        area_lo: 0u64, area_hi: 0i64, id: cid,
+                        vertex_offset: pv_st, segment_offset: ps_st,
+                        layer_index: li_u32, vertex_count: (out.path_verts.len() - pv_st).to_u32(),
+                        segment_count: sc_c.to_u32(), kind: 2u8, winding: 0i8,
+                    })
+                }
+                break
+            }
+            vis[best_seg] = vis_mark
+            walk_next[cur_v] = (best_nv + 1u64).to_u32()
+            walk_seg[cur_v] = best_seg.to_u32()
+            if walk_next[best_nv] != 0u32 {
+                let pv_st2 = out.path_verts.len()
+                let ps_st2 = out.path_segs.len()
+                let ev2 = best_nv
+                let area = i128_zero()
+                let fx: i64 = 0i64; let fy: i64 = 0i64
+                let px: i64 = 0i64; let py: i64 = 0i64
+                let first_pt = true
+                while true {
+                    out.path_verts.push((v_off + ev2).to_u32())
+                    let o_ev = uord[ev2].to_u64()
+                    let vx = ux[o_ev]; let vy = uy[o_ev]
+                    if first_pt {
+                        fx = vx; fy = vy; px = vx; py = vy; first_pt = false
+                    } else {
+                        area = i128_add(area, ft_cross_term(px, py, vx, vy))
+                        px = vx; py = vy
+                    }
+                    let wn2 = walk_next[ev2]
+                    if wn2 == 0u32 { break }
+                    out.path_segs.push((base + walk_seg[ev2].to_u64()).to_u32())
+                    walk_next[ev2] = 0u32; walk_seg[ev2] = 0u32
+                    ev2 = (wn2 - 1u32).to_u64()
+                    if ev2 == best_nv { break }
+                }
+                let pvc = out.path_verts.len() - pv_st2
+                let psc = out.path_segs.len() - ps_st2
+                segs_emitted = segs_emitted + psc
+                let w: i8 = 0i8
+                if pvc >= 3u64 {
+                    area = i128_add(area, ft_cross_term(px, py, fx, fy))
+                    w = ft_i128_sign(area)
+                } else {
+                    area = i128_zero()
+                }
+                let pid = ft_stable_id_child(lid_prefix, 7u8, local_loops)
+                local_loops = local_loops + 1u64
+                let pkind: u8 = if w == 0i8 { degen_inc = degen_inc + 1u64; 3u8 } else { 1u8 }
+                out.paths.push(TopoPath {
+                    area_lo: area.lo, area_hi: area.hi, id: pid,
+                    vertex_offset: pv_st2, segment_offset: ps_st2,
+                    layer_index: li_u32, vertex_count: pvc.to_u32(), segment_count: psc.to_u32(),
+                    kind: pkind, winding: w,
+                })
+                if best_nv == start_v { break }
+            }
+            cur_v = best_nv
+        }
+    }
+    out.layers.push(TopoLayer {
+        vertex_offset: v_off, vertex_count: nv.to_u32(),
+        path_offset: p_off, path_count: (out.paths.len() - p_off).to_u32(),
+    })
+    (0i32, open_inc, degen_inc, nm_inc)
+}
+
+@cold
+fn ft_fallback_layer(
+    f: FusedResult, li_u32: u32, lid: u64, base: u64, cnt: u64,
+    v_off: u64, p_off: u64,
+    mut out: TopoResult,
+) -> (i32, u64, u64, u64) {
+    let tmp_m1 = M1Result.new(0u64, 1u64, cnt)
+    tmp_m1.snap_layers.push(LayerDesc { offset: 0u64, count: cnt.to_u32() })
+    for k in 0u64..cnt {
+        let si = base + k
+        tmp_m1.snap_layer_idx.push(0u32)
+        tmp_m1.snap_tri_idx.push(f.seg_tri_idx[si])
+        tmp_m1.snap_seg_ids.push(f.seg_ids[si])
+        tmp_m1.snap_tri_ids.push(f.seg_tri_ids[si])
+        tmp_m1.snap_edge_a.push(f.seg_edge_a[si])
+        tmp_m1.snap_edge_b.push(f.seg_edge_b[si])
+        tmp_m1.snap_x0.push(f.seg_x0[si]); tmp_m1.snap_y0.push(f.seg_y0[si])
+        tmp_m1.snap_x1.push(f.seg_x1[si]); tmp_m1.snap_y1.push(f.seg_y1[si])
+        tmp_m1.snap_err_x0.push(f.seg_err_x0[si]); tmp_m1.snap_err_y0.push(f.seg_err_y0[si])
+        tmp_m1.snap_err_x1.push(f.seg_err_x1[si]); tmp_m1.snap_err_y1.push(f.seg_err_y1[si])
+    }
+    tmp_m1.snap_kept_count = cnt
+    let tmp_s = Schedule {
+        minimum_z: 0i64, maximum_z: 0i64, first_plane_z: 0i64,
+        first_layer_height: 0i64, layer_step: 0i64,
+        layer_z: [0i64].to_vec(), print_z: [0i64].to_vec(), layer_ids: [lid].to_vec(),
+    }
+    let tmp_t = TopoResult.new()
+    let rc = m2_topology_reconstruct(tmp_s, tmp_m1, mut tmp_t)
+    if rc != 0i32 { return (rc, 0u64, 0u64, 0u64) }
+    let pv_base = out.path_verts.len()
+    let ps_base = out.path_segs.len()
+    for v in tmp_t.vertices {
+        out.vertices.push(TopoVertex { id: v.id, x: v.x, y: v.y, layer_index: li_u32, degree: v.degree })
+    }
+    for pv in tmp_t.path_verts {
+        out.path_verts.push((v_off + pv.to_u64()).to_u32())
+    }
+    for ps in tmp_t.path_segs {
+        out.path_segs.push((base + ps.to_u64()).to_u32())
+    }
+    for p in tmp_t.paths {
+        out.paths.push(TopoPath {
+            area_lo: p.area_lo, area_hi: p.area_hi, id: p.id,
+            vertex_offset: pv_base + p.vertex_offset, segment_offset: ps_base + p.segment_offset,
+            layer_index: li_u32, vertex_count: p.vertex_count, segment_count: p.segment_count,
+            kind: p.kind, winding: p.winding,
+        })
+    }
+    out.layers.push(TopoLayer {
+        vertex_offset: v_off, vertex_count: tmp_t.vertices.len().to_u32(),
+        path_offset: p_off, path_count: tmp_t.paths.len().to_u32(),
+    })
+    (0i32, tmp_t.open_chain_count, tmp_t.degen_loop_count, tmp_t.non_manifold_count)
+}
+
+@inline(never)
+@overflow(wrap)
+fn ft_cluster_layer(
+    sx0_v: [i64], sy0_v: [i64], sx1_v: [i64], sy1_v: [i64],
+    base: u64, cnt: u64, mask: u64, cur_stamp: u32,
+    mut ht: [HtSlot], mut ux: [i64], mut uy: [i64],
+    mut seg_ab: [u64],
+) -> (u64, i64, i64, i64, i64) {
+    let end_src = base + cnt
+    let need_u = cnt * 2u64
+    if sx0_v.len() < end_src || sy0_v.len() < end_src || sx1_v.len() < end_src || sy1_v.len() < end_src ||
+       seg_ab.len() < cnt || ux.len() < need_u || uy.len() < need_u || ht.len() <= mask {
+        return (0xffff_ffff_ffff_ffffu64, 0i64, 0i64, 0i64, 0i64)
+    }
+    let nv_u32: u32 = 0u32
+    let has_prev = false
+    let prev_x0: i64 = 0i64
+    let prev_y0: i64 = 0i64
+    let prev_va: u32 = 0u32
+    // Bounding box of the unique vertices, tracked in registers while inserting.
+    if cnt == 0u64 { return (0u64, 0i64, 0i64, 0i64, 0i64) }
+    let min_x: i64 = sx0_v[base]
+    let max_x: i64 = min_x
+    let min_y: i64 = sy0_v[base]
+    let max_y: i64 = min_y
+
+    for k in 0u64..cnt {
+        let si = base + k
+        let x0 = sx0_v[si]; let y0 = sy0_v[si]
+        let va: u32 = 0u32
+        if has_prev && x0 == prev_x0 && y0 == prev_y0 {
+            va = prev_va
+        } else {
+            let slot = ft_xy_hash(x0, y0) & mask
+            while true {
+                let s0 = ht[slot]
+                if s0.stamp != cur_stamp {
+                    va = nv_u32
+                    let uid = va.to_u64()
+                    ux[uid] = x0; uy[uid] = y0
+                    if x0 < min_x { min_x = x0 } else if x0 > max_x { max_x = x0 }
+                    if y0 < min_y { min_y = y0 } else if y0 > max_y { max_y = y0 }
+                    ht[slot] = HtSlot { x: x0, y: y0, val: va, stamp: cur_stamp }
+                    nv_u32 = va + 1u32
+                    break
+                }
+                if s0.x == x0 && s0.y == y0 {
+                    va = s0.val
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+            has_prev = true
+            prev_x0 = x0; prev_y0 = y0; prev_va = va
+        }
+        let vb_out: u32 = 0u32
+        let x1 = sx1_v[si]; let y1 = sy1_v[si]
+        let slot1 = ft_xy_hash(x1, y1) & mask
+        while true {
+            let s1 = ht[slot1]
+            if s1.stamp != cur_stamp {
+                let vb = nv_u32
+                let uid1 = vb.to_u64()
+                ux[uid1] = x1; uy[uid1] = y1
+                if x1 < min_x { min_x = x1 } else if x1 > max_x { max_x = x1 }
+                if y1 < min_y { min_y = y1 } else if y1 > max_y { max_y = y1 }
+                ht[slot1] = HtSlot { x: x1, y: y1, val: vb, stamp: cur_stamp }
+                vb_out = vb
+                nv_u32 = vb + 1u32
+                break
+            }
+            if s1.x == x1 && s1.y == y1 {
+                vb_out = s1.val
+                break
+            }
+            slot1 = (slot1 + 1u64) & mask
+        }
+        seg_ab[k] = (va.to_u64() << 32u64) | vb_out.to_u64()
+    }
+    (nv_u32.to_u64(), min_x, max_x, min_y, max_y)
+}
+
+@overflow(wrap)
+pub fn fused_topology_reconstruct(s: Schedule, f: FusedResult, mut ws: FusedTopoWorkspace, mut out: TopoResult) -> i32 {
+    let layer_n = s.layer_z.len()
+    let lids_v: [u64] = s.layer_ids
+    let lo_v: [u64] = f.layer_off
+    let lc_v: [u32] = f.layer_cnt
+    let sx0_v: [i64] = f.seg_x0
+    let sy0_v: [i64] = f.seg_y0
+    let sx1_v: [i64] = f.seg_x1
+    let sy1_v: [i64] = f.seg_y1
+
+    out.layers.clear()
+    out.vertices.clear()
+    out.paths.clear()
+    out.path_verts.clear()
+    out.path_segs.clear()
+    out.open_chain_count = 0u64
+    out.degen_loop_count = 0u64
+    out.non_manifold_count = 0u64
+
+    out.layers.reserve(layer_n)
+    out.vertices.reserve(f.kept_count)
+    out.path_verts.reserve(f.kept_count)
+    out.path_segs.reserve(f.kept_count)
+
+    let max_cnt: u64 = 16u64
+    for li in 0u64..layer_n {
+        let c = lc_v[li].to_u64()
+        if c > max_cnt { max_cnt = c }
+    }
+    let max_cap: u64 = 16u64
+    // A layer has at most `2 * cnt` unique vertices, so `3 * cnt` (rounded up to a
+    // power of two) is strictly greater than the worst-case fill -> never loops.
+    let target_max = max_cnt * 2u64 + max_cnt
+    while max_cap < target_max { max_cap = max_cap << 1u64 }
+    let max_pts = max_cnt * 2u64
+
+    ft_ensure_ht(mut ws.ht, max_cap)
+    fm1_ensure_i64_len(mut ws.ux, max_pts)
+    fm1_ensure_i64_len(mut ws.uy, max_pts)
+    fm1_ensure_u32_len(mut ws.uord, max_pts)
+    fm1_ensure_u32_len(mut ws.uinv, max_pts)
+    fm1_ensure_u32_len(mut ws.adj0, max_pts)
+    fm1_ensure_u32_len(mut ws.adj1, max_pts)
+    fm1_ensure_u64_len(mut ws.seg_ab, max_cnt)
+    fm1_ensure_u8_len(mut ws.vis, max_cnt)
+    fm1_ensure_u64_len(mut ws.pack_keys, max_pts)
+    fm1_ensure_u64_len(mut ws.pack_tmp, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_off, max_pts + 1u64)
+    fm1_ensure_u32_len(mut ws.csr_cur, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_seg, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_nb, max_pts)
+    fm1_ensure_u32_len(mut ws.csr_ws, max_pts)
+    ft_ensure_vl_len(mut ws.vl, max_pts)
+
+    let ht_vec = std.mem.take(mut ws.ht)
+    let ux_vec = std.mem.take(mut ws.ux)
+    let uy_vec = std.mem.take(mut ws.uy)
+    let uord_vec = std.mem.take(mut ws.uord)
+    let uinv_vec = std.mem.take(mut ws.uinv)
+    let adj0_vec = std.mem.take(mut ws.adj0)
+    let adj1_vec = std.mem.take(mut ws.adj1)
+    let seg_ab_vec = std.mem.take(mut ws.seg_ab)
+    let vis_vec = std.mem.take(mut ws.vis)
+    let pack_keys_vec = std.mem.take(mut ws.pack_keys)
+    let pack_tmp_vec = std.mem.take(mut ws.pack_tmp)
+    let csr_off_vec = std.mem.take(mut ws.csr_off)
+    let csr_cur_vec = std.mem.take(mut ws.csr_cur)
+    let csr_seg_vec = std.mem.take(mut ws.csr_seg)
+    let csr_nb_vec = std.mem.take(mut ws.csr_nb)
+    let csr_ws_vec = std.mem.take(mut ws.csr_ws)
+    let vl_vec = std.mem.take(mut ws.vl)
+
+    let ht: [HtSlot] = std.Vec.view_of_mut(mut ht_vec)
+    let ux: [i64] = std.Vec.view_of_mut(mut ux_vec)
+    let uy: [i64] = std.Vec.view_of_mut(mut uy_vec)
+    let uord: [u32] = std.Vec.view_of_mut(mut uord_vec)
+    let uinv: [u32] = std.Vec.view_of_mut(mut uinv_vec)
+    let adj0: [u32] = std.Vec.view_of_mut(mut adj0_vec)
+    let adj1: [u32] = std.Vec.view_of_mut(mut adj1_vec)
+    let seg_ab: [u64] = std.Vec.view_of_mut(mut seg_ab_vec)
+    let vis: [u8] = std.Vec.view_of_mut(mut vis_vec)
+    let pk: [u64] = std.Vec.view_of_mut(mut pack_keys_vec)
+    let pt: [u64] = std.Vec.view_of_mut(mut pack_tmp_vec)
+    let csr_off: [u32] = std.Vec.view_of_mut(mut csr_off_vec)
+    let csr_cur: [u32] = std.Vec.view_of_mut(mut csr_cur_vec)
+    let csr_seg: [u32] = std.Vec.view_of_mut(mut csr_seg_vec)
+    let csr_nb: [u32] = std.Vec.view_of_mut(mut csr_nb_vec)
+    let csr_ws: [u32] = std.Vec.view_of_mut(mut csr_ws_vec)
+    let vl: [FtVlink] = std.Vec.view_of_mut(mut vl_vec)
+    let sids_v: [u64] = f.seg_ids
+
+    let cur_stamp = ws.stamp
+    let cur_vis_gen = ws.vis_gen
+    let open_total: u64 = 0u64
+    let degen_total: u64 = 0u64
+    let nm_total: u64 = 0u64
+    let sentinel: u32 = 0xffff_ffffu32
+    let base_prefix = fnv_u32_le(FNV_OFFSET, 1u32)
+
+    for li in 0u64..layer_n {
+        let base = lo_v[li]
+        let cnt = lc_v[li].to_u64()
+        let v_off = out.vertices.len()
+        let p_off = out.paths.len()
+        if cnt == 0u64 {
+            out.layers.push(TopoLayer { vertex_offset: v_off, vertex_count: 0u32, path_offset: p_off, path_count: 0u32 })
+            continue
+        }
+        let lid = lids_v[li]
+        let lid_prefix = fnv_u64_le(base_prefix, lid)
+        let li_u32 = li.to_u32()
+
+        if cur_stamp >= 0xffff_fffeu32 {
+            ft_reset_stamps(mut ht)
+            cur_stamp = 1u32
+        } else {
+            cur_stamp = cur_stamp + 1u32
+        }
+        let cap: u64 = 16u64
+        let target = cnt * 2u64 + cnt
+        while cap < target { cap = cap << 1u64 }
+        let mask = cap - 1u64
+
+        let cr = ft_cluster_layer(sx0_v, sy0_v, sx1_v, sy1_v, base, cnt, mask, cur_stamp, mut ht, mut ux, mut uy, mut seg_ab)
+        if cr.0 == 0xffff_ffff_ffff_ffffu64 { return -1i32 }
+        let nv = cr.0
+        let min_x = cr.1
+        let max_x = cr.2
+        let min_y = cr.3
+        let max_y = cr.4
+
+        let pure_deg2 = nv == cnt
+        let x_span = (max_x - min_x).to_u64()
+        let y_span = (max_y - min_y).to_u64()
+        let packed = ft_pack_verts(mut uord, mut uinv, mut pk, mut pt, ux, uy, nv, min_x, min_y, x_span, y_span)
+        if !packed {
+            for i in 0u64..nv { uord[i] = i.to_u32() }
+            ft_sort_verts(mut uord, ux, uy, nv)
+            for r in 0u64..nv { uinv[uord[r].to_u64()] = r.to_u32() }
+        }
+        // Same i32-window test as `ft_pack_verts`: when it holds and packing
+        // succeeded, `pk[r]` already is the packed `(x, y)` of rank `r`.
+        let xy_decoded = packed && min_x >= -2_000_000_000i64 && min_x <= 2_000_000_000i64 - x_span.to_i64() &&
+                         min_y >= -2_000_000_000i64 && min_y <= 2_000_000_000i64 - y_span.to_i64()
+        if pure_deg2 {
+            if vl.len() < nv || seg_ab.len() < cnt || pk.len() < nv || uinv.len() < nv { return -1i32 }
+            for vi in 0u64..nv { vl[vi] = FtVlink { nb: 0u32, sg: 0u32, first: sentinel, deg: 0u32 } }
+            // Remap ALL `0..<cnt` segments before giving up: the general walker needs a
+            // fully remapped `seg_ab` even when `pure_deg2` flips to false. The XOR
+            // links are filled in the same pass; the degree check below is branchless.
+            // Blood slice reads are value copies, so each link is written back explicitly.
+            for k in 0u64..cnt {
+                let ab = seg_ab[k]
+                let va = uinv[ab >> 32u64].to_u64()
+                let vb = uinv[ab & 0xffff_ffffu64].to_u64()
+                seg_ab[k] = (va << 32u64) | vb
+                let ku = k.to_u32()
+                let la = vl[va]
+                if la.deg == 0u32 { la.first = ku }
+                la.nb = la.nb ^ vb.to_u32()
+                la.sg = la.sg ^ ku
+                la.deg = la.deg + 1u32
+                vl[va] = la
+                let lb = vl[vb]
+                if lb.deg == 0u32 { lb.first = ku }
+                lb.nb = lb.nb ^ va.to_u32()
+                lb.sg = lb.sg ^ ku
+                lb.deg = lb.deg + 1u32
+                vl[vb] = lb
+            }
+            let bad_deg: u32 = 0u32
+            for vi in 0u64..nv { bad_deg = bad_deg | (vl[vi].deg ^ 2u32) }
+            if bad_deg != 0u32 { pure_deg2 = false }
+        }
+
+        if pure_deg2 {
+            let lim32: i64 = 1_000_000i64
+            let lim_i32_max: i64 = 2_000_000_000i64
+            let rxy_safe = min_x >= -lim_i32_max && max_x <= lim_i32_max && min_y >= -lim_i32_max && max_y <= lim_i32_max
+            let area64_safe = nv <= 2_000_000u64 && min_x >= -lim32 && max_x <= lim32 && min_y >= -lim32 && max_y <= lim32
+            let pv_base = out.path_verts.len()
+            let ps_base = out.path_segs.len()
+            let v_end = v_off + nv
+            let pv_end = pv_base + cnt
+            let ps_end = ps_base + cnt
+            ft_ensure_tv_len(mut out.vertices, v_end)
+            fm1_ensure_u32_len(mut out.path_verts, pv_end)
+            fm1_ensure_u32_len(mut out.path_segs, ps_end)
+            let v_mut: [TopoVertex] = std.Vec.view_of_mut(mut out.vertices)
+            let pv_mut: [u32] = std.Vec.view_of_mut(mut out.path_verts)
+            let ps_mut: [u32] = std.Vec.view_of_mut(mut out.path_segs)
+            if v_mut.len() < v_end || pv_mut.len() < pv_end || ps_mut.len() < ps_end || pk.len() < nv { return -1i32 }
+            let vi_e: u64 = 0u64
+            while vi_e + 4u64 <= nv {
+                let v1 = vi_e + 1u64; let v2 = vi_e + 2u64; let v3 = vi_e + 3u64
+                let dv = v_off + vi_e; let dv1 = dv + 1u64; let dv2 = dv + 2u64; let dv3 = dv + 3u64
+                if v3 >= nv || dv >= v_end || dv1 >= v_end || dv2 >= v_end || dv3 >= v_end { return -1i32 }
+                let x0: i64 = 0i64
+                let y0: i64 = 0i64
+                let x1: i64 = 0i64
+                let y1: i64 = 0i64
+                let x2: i64 = 0i64
+                let y2: i64 = 0i64
+                let x3: i64 = 0i64
+                let y3: i64 = 0i64
+                if xy_decoded {
+                    let p0 = pk[vi_e]
+                    let p1 = pk[v1]
+                    let p2 = pk[v2]
+                    let p3 = pk[v3]
+                    x0 = (p0 >> 32u64).to_u32().to_i32().to_i64()
+                    y0 = p0.to_u32().to_i32().to_i64()
+                    x1 = (p1 >> 32u64).to_u32().to_i32().to_i64()
+                    y1 = p1.to_u32().to_i32().to_i64()
+                    x2 = (p2 >> 32u64).to_u32().to_i32().to_i64()
+                    y2 = p2.to_u32().to_i32().to_i64()
+                    x3 = (p3 >> 32u64).to_u32().to_i32().to_i64()
+                    y3 = p3.to_u32().to_i32().to_i64()
+                } else {
+                    let o0 = uord[vi_e].to_u64(); let o1 = uord[v1].to_u64()
+                    let o2 = uord[v2].to_u64(); let o3 = uord[v3].to_u64()
+                    x0 = ux[o0]; y0 = uy[o0]
+                    x1 = ux[o1]; y1 = uy[o1]
+                    x2 = ux[o2]; y2 = uy[o2]
+                    x3 = ux[o3]; y3 = uy[o3]
+                    if rxy_safe {
+                        pk[vi_e] = (x0.to_i32().to_u32().to_u64() << 32u64) | y0.to_i32().to_u32().to_u64()
+                        pk[v1] = (x1.to_i32().to_u32().to_u64() << 32u64) | y1.to_i32().to_u32().to_u64()
+                        pk[v2] = (x2.to_i32().to_u32().to_u64() << 32u64) | y2.to_i32().to_u32().to_u64()
+                        pk[v3] = (x3.to_i32().to_u32().to_u64() << 32u64) | y3.to_i32().to_u32().to_u64()
+                    }
+                }
+                let ids = ft_vid4(lid_prefix, vi_e)
+                v_mut[dv] = TopoVertex { id: ids.0, x: x0, y: y0, layer_index: li_u32, degree: 2u32 }
+                v_mut[dv1] = TopoVertex { id: ids.1, x: x1, y: y1, layer_index: li_u32, degree: 2u32 }
+                v_mut[dv2] = TopoVertex { id: ids.2, x: x2, y: y2, layer_index: li_u32, degree: 2u32 }
+                v_mut[dv3] = TopoVertex { id: ids.3, x: x3, y: y3, layer_index: li_u32, degree: 2u32 }
+                vi_e = vi_e + 4u64
+            }
+            while vi_e < nv {
+                let vx: i64 = 0i64
+                let vy: i64 = 0i64
+                if xy_decoded {
+                    let pv = pk[vi_e]
+                    vx = (pv >> 32u64).to_u32().to_i32().to_i64()
+                    vy = pv.to_u32().to_i32().to_i64()
+                } else {
+                    let old = uord[vi_e].to_u64()
+                    vx = ux[old]; vy = uy[old]
+                    if rxy_safe {
+                        pk[vi_e] = (vx.to_i32().to_u32().to_u64() << 32u64) | vy.to_i32().to_u32().to_u64()
+                    }
+                }
+                v_mut[v_off + vi_e] = TopoVertex {
+                    id: ft_stable_id_child(lid_prefix, 11u8, vi_e),
+                    x: vx, y: vy, layer_index: li_u32, degree: 2u32,
+                }
+                vi_e = vi_e + 1u64
+            }
+            let local_loop_id: u64 = 0u64
+            let step_i: u64 = 0u64
+            if area64_safe {
+                for start_v in 0u64..nv {
+                    let sl = vl[start_v]
+                    if sl.first == sentinel { continue }
+                    // Leave towards the lower-ranked neighbour (ties: the first segment).
+                    let s0 = sl.first
+                    let ab0 = seg_ab[s0.to_u64()]
+                    let n0 = ((ab0 >> 32u64).to_u32() ^ ab0.to_u32()) ^ start_v.to_u32()
+                    let n1 = sl.nb ^ n0
+                    let use_n1 = n1 < n0
+                    let cur_s = if use_n1 { (sl.sg ^ s0).to_u64() } else { s0.to_u64() }
+                    let next_v = if use_n1 { n1.to_u64() } else { n0.to_u64() }
+                    sl.first = sentinel
+                    vl[start_v] = sl
+                    let pv_off = pv_base + step_i
+                    let ps_off = ps_base + step_i
+                    let cur_v = start_v
+                    let area64: i64 = 0i64
+                    let seg_cnt: u32 = 0u32
+                    let p0 = pk[cur_v]
+                    let px = (p0 >> 32u64).to_u32().to_i32().to_i64()
+                    let py = p0.to_u32().to_i32().to_i64()
+                    while true {
+                        if step_i < cnt {
+                            pv_mut[pv_base + step_i] = (v_off + cur_v).to_u32()
+                            ps_mut[ps_base + step_i] = (base + cur_s).to_u32()
+                        }
+                        step_i = step_i + 1u64
+                        seg_cnt = seg_cnt + 1u32
+                        let pn = pk[next_v]
+                        let nx = (pn >> 32u64).to_u32().to_i32().to_i64()
+                        let ny = pn.to_u32().to_i32().to_i64()
+                        area64 = area64 + (px * ny - py * nx)
+                        px = nx; py = ny
+                        if next_v == start_v { break }
+                        // One dependent link load steps to the next vertex/segment.
+                        let l = vl[next_v]
+                        let after = l.nb ^ cur_v.to_u32()
+                        cur_s = cur_s ^ l.sg.to_u64()
+                        l.first = sentinel
+                        vl[next_v] = l
+                        cur_v = next_v
+                        next_v = after.to_u64()
+                    }
+                    let pid = ft_stable_id_child(lid_prefix, 7u8, local_loop_id)
+                    local_loop_id = local_loop_id + 1u64
+                    let w: i8 = 0i8; let area_out = i128_zero()
+                    if seg_cnt >= 3u32 {
+                        area_out = i128_from_i64(area64)
+                        w = if area64 < 0i64 { -1i8 } else if area64 > 0i64 { 1i8 } else { 0i8 }
+                    }
+                    let pkind: u8 = if w == 0i8 { degen_total = degen_total + 1u64; 3u8 } else { 1u8 }
+                    out.paths.push(TopoPath {
+                        area_lo: area_out.lo, area_hi: area_out.hi, id: pid,
+                        vertex_offset: pv_off, segment_offset: ps_off,
+                        layer_index: li_u32, vertex_count: seg_cnt, segment_count: seg_cnt,
+                        kind: pkind, winding: w,
+                    })
+                }
+            } else {
+                for start_v in 0u64..nv {
+                    let sl = vl[start_v]
+                    if sl.first == sentinel { continue }
+                    // Leave towards the lower-ranked neighbour (ties: the first segment).
+                    let s0 = sl.first
+                    let ab0 = seg_ab[s0.to_u64()]
+                    let n0 = ((ab0 >> 32u64).to_u32() ^ ab0.to_u32()) ^ start_v.to_u32()
+                    let n1 = sl.nb ^ n0
+                    let use_n1 = n1 < n0
+                    let cur_s = if use_n1 { (sl.sg ^ s0).to_u64() } else { s0.to_u64() }
+                    let next_v = if use_n1 { n1.to_u64() } else { n0.to_u64() }
+                    sl.first = sentinel
+                    vl[start_v] = sl
+                    let pv_off = pv_base + step_i
+                    let ps_off = ps_base + step_i
+                    let cur_v = start_v
+                    let area = i128_zero()
+                    let seg_cnt: u32 = 0u32
+                    let prev_orig = uord[cur_v].to_u64()
+                    let px = ux[prev_orig]; let py = uy[prev_orig]
+                    while true {
+                        if step_i < cnt {
+                            pv_mut[pv_base + step_i] = (v_off + cur_v).to_u32()
+                            ps_mut[ps_base + step_i] = (base + cur_s).to_u32()
+                        }
+                        step_i = step_i + 1u64
+                        seg_cnt = seg_cnt + 1u32
+                        let n_orig = uord[next_v].to_u64()
+                        let nx = ux[n_orig]; let ny = uy[n_orig]
+                        area = i128_add(area, ft_cross_term(px, py, nx, ny))
+                        px = nx; py = ny
+                        if next_v == start_v { break }
+                        // One dependent link load steps to the next vertex/segment.
+                        let l = vl[next_v]
+                        let after = l.nb ^ cur_v.to_u32()
+                        cur_s = cur_s ^ l.sg.to_u64()
+                        l.first = sentinel
+                        vl[next_v] = l
+                        cur_v = next_v
+                        next_v = after.to_u64()
+                    }
+                    let pid = ft_stable_id_child(lid_prefix, 7u8, local_loop_id)
+                    local_loop_id = local_loop_id + 1u64
+                    let w: i8 = if seg_cnt >= 3u32 { ft_i128_sign(area) } else { area = i128_zero(); 0i8 }
+                    let pkind: u8 = if w == 0i8 { degen_total = degen_total + 1u64; 3u8 } else { 1u8 }
+                    out.paths.push(TopoPath {
+                        area_lo: area.lo, area_hi: area.hi, id: pid,
+                        vertex_offset: pv_off, segment_offset: ps_off,
+                        layer_index: li_u32, vertex_count: seg_cnt, segment_count: seg_cnt,
+                        kind: pkind, winding: w,
+                    })
+                }
+            }
+            out.layers.push(TopoLayer {
+                vertex_offset: v_off, vertex_count: nv.to_u32(),
+                path_offset: p_off, path_count: (out.paths.len() - p_off).to_u32(),
+            })
+        } else {
+            if cur_vis_gen == 255u8 {
+                std.slice.fill(mut vis, 0u8)
+                cur_vis_gen = 1u8
+            } else {
+                cur_vis_gen = cur_vis_gen + 1u8
+            }
+            if nv == cnt {
+                for r in 0u64..nv { uinv[r] = r.to_u32() }
+            }
+            let gr = ft_topo_general_layer(
+                lid_prefix, li_u32, base, cnt, nv, v_off, p_off, cur_vis_gen, sids_v,
+                ux, uy, uord, uinv, mut seg_ab,
+                mut adj1, mut csr_off, mut csr_cur, mut csr_seg, mut csr_nb,
+                mut adj0, mut csr_ws, mut vis, mut out,
+            )
+            if gr.0 != 0i32 { return gr.0 }
+            open_total = open_total + gr.1
+            degen_total = degen_total + gr.2
+            nm_total = nm_total + gr.3
+        }
+    }
+
+    out.open_chain_count = open_total
+    out.degen_loop_count = degen_total
+    out.non_manifold_count = nm_total
+
+    ws.stamp = cur_stamp
+    ws.vis_gen = cur_vis_gen
+    ws.ht = move ht_vec
+    ws.ux = move ux_vec
+    ws.uy = move uy_vec
+    ws.uord = move uord_vec
+    ws.uinv = move uinv_vec
+    ws.adj0 = move adj0_vec
+    ws.adj1 = move adj1_vec
+    ws.seg_ab = move seg_ab_vec
+    ws.vis = move vis_vec
+    ws.pack_keys = move pack_keys_vec
+    ws.pack_tmp = move pack_tmp_vec
+    ws.csr_off = move csr_off_vec
+    ws.csr_cur = move csr_cur_vec
+    ws.csr_seg = move csr_seg_vec
+    ws.csr_nb = move csr_nb_vec
+    ws.csr_ws = move csr_ws_vec
+    ws.vl = move vl_vec
+    0i32
+}

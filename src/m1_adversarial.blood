@@ -1,0 +1,88 @@
+namespace blood_slice
+
+fn make_tiny_valid_mesh() -> Mesh {
+    synthetic_mesh(200i64)
+}
+
+test "m1 adversarial schedule bounds and monotonicity" {
+    let m = make_tiny_valid_mesh()
+    let r = M1Result.new(m.tri_ids.len(), 2u64, 64u64)
+
+    // min(i64) plane Z rejected without signed overflow
+    let s1 = Schedule {
+        minimum_z: -9223372036854775808i64,
+        maximum_z: 0i64,
+        first_plane_z: -9223372036854775808i64,
+        first_layer_height: 200i64,
+        layer_step: 200i64,
+        layer_z: [-9223372036854775808i64, 1000i64].to_vec(),
+        print_z: [0i64, 1200i64].to_vec(),
+        layer_ids: [1u64, 2u64].to_vec(),
+    }
+    assert m1_build_spans(m, s1, mut r) == -5i32
+
+    // duplicate layer_z rejected
+    let s2 = Schedule {
+        minimum_z: 0i64, maximum_z: 2000i64, first_plane_z: 1000i64,
+        first_layer_height: 200i64, layer_step: 200i64,
+        layer_z: [1000i64, 1000i64].to_vec(),
+        print_z: [1100i64, 1100i64].to_vec(),
+        layer_ids: [1u64, 2u64].to_vec(),
+    }
+    assert m1_build_spans(m, s2, mut r) == -5i32
+
+    // descending layer_z rejected
+    let s3 = Schedule {
+        minimum_z: 0i64, maximum_z: 2000i64, first_plane_z: 1200i64,
+        first_layer_height: 200i64, layer_step: 200i64,
+        layer_z: [1200i64, 1000i64].to_vec(),
+        print_z: [1300i64, 1100i64].to_vec(),
+        layer_ids: [1u64, 2u64].to_vec(),
+    }
+    assert m1_build_spans(m, s3, mut r) == -5i32
+}
+
+test "m1 adversarial nan vertices and bad raw segments" {
+    let m = make_tiny_valid_mesh()
+    let s = make_schedule(m, 200i64)
+    let r = M1Result.new(m.tri_ids.len(), s.layer_z.len(), 64u64)
+
+    // NaN vertex Z rejected in spans
+    let m_nan_z = make_tiny_valid_mesh()
+    m_nan_z.vertex_z[0] = std.f64.NAN
+    assert m1_build_spans(m_nan_z, s, mut r) == -6i32
+
+    // NaN vertex X rejected in intersections
+    let m_nan_x = make_tiny_valid_mesh()
+    m_nan_x.vertex_x[0] = std.f64.NAN
+    assert m1_build_spans(m_nan_x, s, mut r) == 0i32
+    assert m1_build_intersections(m_nan_x, s, mut r) == -14i32
+
+    // Valid pipeline then corrupt seg id and edge tag
+    assert m1_build_spans(m, s, mut r) == 0i32
+    assert m1_build_intersections(m, s, mut r) == 0i32
+    let orig_sid = r.raw_seg_ids[0]
+    r.raw_seg_ids[0] = 0u64
+    assert m1_build_snapped(s, mut r) == -23i32
+    r.raw_seg_ids[0] = orig_sid
+    r.raw_edge_a[0] = 9u8
+    assert m1_build_snapped(s, mut r) == -23i32
+}
+
+test "m1 numeric intrinsics and hardware fma" {
+    // -0.0 round-trip
+    let nz = std.f64.from_bits(1u64 << 63u64)
+    assert std.f64.to_bits(nz) == 0x8000_0000_0000_0000u64
+    assert std.f64.to_bits(std.f64.abs(nz)) == 0u64
+    assert std.f64.to_bits(std.f64.floor(nz)) == 0x8000_0000_0000_0000u64
+    assert std.f64.to_bits(std.f64.ceil(-0.25)) == 0x8000_0000_0000_0000u64
+    // round halves away from zero including predecessor of 0.5
+    assert std.f64.round(0.49999999999999994) == 0.0
+    assert std.f64.to_bits(std.f64.round(-0.49999999999999994)) == 0x8000_0000_0000_0000u64
+    assert std.f64.round(2.5) == 3.0
+    assert std.f64.round(-2.5) == -3.0
+    // true single-rounding hardware FMA: (1 + 2^-52)(1 - 2^-52) - 1 == -2^-104
+    let eps = std.f64.from_bits(0x3cb0_0000_0000_0000u64)
+    let expected = std.f64.from_bits(0xb970_0000_0000_0000u64)
+    assert std.f64.to_bits(std.f64.fma(1.0 + eps, 1.0 - eps, -1.0)) == std.f64.to_bits(expected)
+}

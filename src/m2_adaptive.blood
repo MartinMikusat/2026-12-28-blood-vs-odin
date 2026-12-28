@@ -1,0 +1,253 @@
+namespace blood_slice
+
+// Port of hw_printer unit m2_adaptive (adaptive layer heights) to Blood.
+
+pub struct AdapResult {
+    pub layer_z: Vec<i64>,
+    pub print_z: Vec<i64>,
+    pub min_z: i64,
+    pub max_z: i64,
+}
+
+pub fn AdapResult.new() -> AdapResult {
+    AdapResult {
+        layer_z: Vec.with_capacity<i64>(0u64),
+        print_z: Vec.with_capacity<i64>(0u64),
+        min_z: 0i64,
+        max_z: 0i64,
+    }
+}
+
+// Scratch bin capacity for max slope bins (same bound as the reference unit).
+const ADAP_BIN_CAP: u64 = 200_000u64
+
+// mm -> micrometres with directed rounding, corrected by the exact predicate
+// when the scaled value lands exactly on an integer.
+@overflow(wrap)
+fn mm_to_um_directed(val: f64, is_ceil: bool) -> i64 {
+    let norm: f64 = if val == 0.0 { 0.0 } else { val }
+    let scaled: f64 = norm * 1000.0
+    let q: f64 = if is_ceil { std.f64.ceil(scaled) } else { std.f64.floor(scaled) }
+    let res: i64 = q.to_i64()
+    if q == scaled {
+        let side: i8 = plane_side_exact(norm, res)
+        if !is_ceil && side == -1i8 { res = res - 1i64 }
+        if is_ceil && side == 1i8 { res = res + 1i64 }
+    }
+    res
+}
+
+@inline
+fn adap_store(mut out: AdapResult, idx: u64, bounded: bool, lz: i64, pz: i64) {
+    if bounded {
+        out.layer_z[idx] = lz
+        out.print_z[idx] = pz
+    } else {
+        out.layer_z.push(lz)
+        out.print_z.push(pz)
+    }
+}
+
+@overflow(wrap)
+pub fn m2_adaptive_schedule(m: Mesh, first_layer_height: i64, min_layer_height: i64, max_layer_height: i64, smooth_passes: i32, mut out: AdapResult) -> i32 {
+    let v_n: u64 = m.vertex_z.len()
+    let t_n: u64 = m.tri_a.len()
+    if v_n == 0u64 || t_n == 0u64 { return -1i32 }
+    if m.vertex_x.len() != v_n || m.vertex_y.len() != v_n { return -1i32 }
+    if m.tri_b.len() != t_n || m.tri_c.len() != t_n { return -1i32 }
+    let first_h: i64 = first_layer_height
+    let min_um: i64 = min_layer_height
+    let max_um: i64 = max_layer_height
+    if first_h <= 0i64 || min_um <= 0i64 || max_um < min_um { return -2i32 }
+
+    let vx_s: [f64] = m.vertex_x
+    let vy_s: [f64] = m.vertex_y
+    let vz_s: [f64] = m.vertex_z
+    let ta_s: [u32] = m.tri_a
+    let tb_s: [u32] = m.tri_b
+    let tc_s: [u32] = m.tri_c
+
+    let lim_mm: f64 = 1_000_000_000.0
+    let min_z_mm: f64 = vz_s[0]
+    let max_z_mm: f64 = min_z_mm
+    for vi in 0u64..v_n {
+        let x: f64 = vx_s[vi]
+        let y: f64 = vy_s[vi]
+        let z: f64 = vz_s[vi]
+        if !(std.f64.abs(x) <= lim_mm && std.f64.abs(y) <= lim_mm && std.f64.abs(z) <= lim_mm) { return -3i32 }
+        if z < min_z_mm { min_z_mm = z }
+        if z > max_z_mm { max_z_mm = z }
+    }
+    if max_z_mm <= min_z_mm { return -3i32 }
+
+    let min_z_um: i64 = mm_to_um_directed(min_z_mm, false)
+    let max_z_um: i64 = mm_to_um_directed(max_z_mm, true)
+    let first_sec: i64 = min_z_um + (first_h / 2i64)
+    if first_sec >= max_z_um { return -3i32 }
+
+    let span_um: f64 = (max_z_um - min_z_um).to_f64()
+    let bin_um: f64 = std.f64.max(50.0, std.f64.ceil(span_um / ADAP_BIN_CAP.to_f64()))
+    let bin_n_i: i64 = std.f64.ceil(span_um / bin_um).to_i64()
+    if bin_n_i < 1i64 { bin_n_i = 1i64 }
+    if bin_n_i > ADAP_BIN_CAP.to_i64() { bin_n_i = ADAP_BIN_CAP.to_i64() }
+    let bin_n: u64 = bin_n_i.to_u64()
+
+    // Allocate only the needed bin count (not full 200_000 cap).
+    let bin_bits: Vec<u64> = Vec.with_capacity<u64>(bin_n)
+    let bin_h: Vec<f64> = Vec.with_capacity<f64>(bin_n)
+    let tmp_h: Vec<f64> = Vec.with_capacity<f64>(bin_n)
+    for _ in 0u64..bin_n {
+        bin_bits.push(0u64)
+        bin_h.push(0.0)
+        tmp_h.push(0.0)
+    }
+    if bin_bits.len() < bin_n || bin_h.len() < bin_n || tmp_h.len() < bin_n { return -4i32 }
+
+    // A pre-sized `out` keeps the reference behaviour (hard layer cap); an
+    // empty `out` grows on demand.
+    let max_layers: u64 = out.layer_z.len()
+    let bounded: bool = max_layers > 0u64
+    if bounded && out.print_z.len() < max_layers { return -4i32 }
+
+    let min_z_f: f64 = min_z_um.to_f64()
+    let bin_max_idx: i64 = bin_n_i - 1i64
+
+    for ti in 0u64..t_n {
+        let ia: u64 = ta_s[ti].to_u64()
+        let ib: u64 = tb_s[ti].to_u64()
+        let ic: u64 = tc_s[ti].to_u64()
+        if ia >= v_n || ib >= v_n || ic >= v_n { return -3i32 }
+        let ax: f64 = vx_s[ia]
+        let ay: f64 = vy_s[ia]
+        let az: f64 = vz_s[ia]
+        let bx: f64 = vx_s[ib]
+        let by: f64 = vy_s[ib]
+        let bz: f64 = vz_s[ib]
+        let cx: f64 = vx_s[ic]
+        let cy: f64 = vy_s[ic]
+        let cz: f64 = vz_s[ic]
+        let ux: f64 = bx - ax
+        let uy: f64 = by - ay
+        let uz: f64 = bz - az
+        let wx: f64 = cx - ax
+        let wy: f64 = cy - ay
+        let wz: f64 = cz - az
+        let nx: f64 = uy * wz - uz * wy
+        let ny: f64 = uz * wx - ux * wz
+        let nz: f64 = ux * wy - uy * wx
+        let nlen: f64 = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+        if std.f64.is_nan(nlen) || nlen < 0.000000001 { continue }
+        let abs_nz: f64 = std.f64.abs(nz) / nlen
+        if abs_nz < 0.05 || abs_nz > 0.9995 { continue }
+        let tz_min: f64 = std.f64.min(az, std.f64.min(bz, cz)) * 1000.0 - min_z_f
+        let tz_max: f64 = std.f64.max(az, std.f64.max(bz, cz)) * 1000.0 - min_z_f
+        let b0: i64 = std.f64.floor(tz_min / bin_um).to_i64()
+        let b1: i64 = std.f64.ceil(tz_max / bin_um).to_i64()
+        if b0 < 0i64 { b0 = 0i64 }
+        if b0 > bin_max_idx { b0 = bin_max_idx }
+        if b1 < 0i64 { b1 = 0i64 }
+        if b1 > bin_max_idx { b1 = bin_max_idx }
+        let bits: u64 = std.f64.to_bits(abs_nz)
+        let bi: i64 = b0
+        while bi <= b1 {
+            let u_bi: u64 = bi.to_u64()
+            if bits > bin_bits[u_bi] { bin_bits[u_bi] = bits }
+            bi = bi + 1i64
+        }
+    }
+
+    let min_h: f64 = min_um.to_f64()
+    let max_h: f64 = max_um.to_f64()
+    let h_span: f64 = max_h - min_h
+    for hb in 0u64..bin_n {
+        let nzv: f64 = std.f64.from_bits(bin_bits[hb])
+        if nzv <= 0.05 {
+            bin_h[hb] = max_h
+        } else {
+            let t: f64 = (nzv - 0.05) / 0.90
+            let tc: f64 = if t < 0.0 { 0.0 } else { t }
+            let t_clamped: f64 = if tc > 1.0 { 1.0 } else { tc }
+            bin_h[hb] = max_h - t_clamped * h_span
+        }
+    }
+
+    let passes: i32 = if smooth_passes <= 0i32 {
+        3i32
+    } else if smooth_passes > 64i32 {
+        64i32
+    } else {
+        smooth_passes
+    }
+    for _ in 0i32..passes {
+        if bin_n == 1u64 {
+            tmp_h[0] = 0.25 * bin_h[0] + 0.5 * bin_h[0] + 0.25 * bin_h[0]
+        } else {
+            tmp_h[0] = 0.25 * bin_h[0] + 0.5 * bin_h[0] + 0.25 * bin_h[1]
+            for sb in 1u64..(bin_n - 1u64) {
+                tmp_h[sb] = 0.25 * bin_h[sb - 1u64] + 0.5 * bin_h[sb] + 0.25 * bin_h[sb + 1u64]
+            }
+            let lb: u64 = bin_n - 1u64
+            tmp_h[lb] = 0.25 * bin_h[lb - 1u64] + 0.5 * bin_h[lb] + 0.25 * bin_h[lb]
+        }
+        for cb in 0u64..bin_n {
+            bin_h[cb] = tmp_h[cb]
+        }
+    }
+
+    let cur_top: i64 = min_z_um + first_h
+    adap_store(mut out, 0u64, bounded, first_sec, cur_top)
+    let out_n: u64 = 1u64
+    while true {
+        let kb0: i64 = ((cur_top - min_z_um).to_f64() / bin_um).to_i64()
+        let kb0c: i64 = if kb0 < 0i64 {
+            0i64
+        } else if kb0 > bin_max_idx {
+            bin_max_idx
+        } else {
+            kb0
+        }
+        let target: f64 = bin_h[kb0c.to_u64()]
+        let target_ceil: i64 = std.f64.ceil(target).to_i64()
+        let kb1: i64 = ((cur_top + target_ceil - min_z_um).to_f64() / bin_um).to_i64()
+        let kb1c: i64 = if kb1 < 0i64 {
+            0i64
+        } else if kb1 > bin_max_idx {
+            bin_max_idx
+        } else {
+            kb1
+        }
+        let kb: i64 = kb0c
+        while kb <= kb1c {
+            let cand: f64 = bin_h[kb.to_u64()]
+            if cand < target { target = cand }
+            kb = kb + 1i64
+        }
+        let step_raw: i64 = std.f64.round(target / 10.0).to_i64() * 10i64
+        let step_min: i64 = if step_raw < min_um { min_um } else { step_raw }
+        let step: i64 = if step_min > max_um { max_um } else { step_min }
+        let next_top: i64 = cur_top + step
+        let sec: i64 = cur_top + (step / 2i64)
+        if sec >= max_z_um { break }
+        if bounded && out_n >= max_layers { return -5i32 }
+        adap_store(mut out, out_n, bounded, sec, next_top)
+        out_n = out_n + 1u64
+        cur_top = next_top
+    }
+
+    out.min_z = min_z_um
+    out.max_z = max_z_um
+    0i32
+}
+
+@overflow(wrap)
+pub fn hash_adaptive(a: AdapResult) -> u64 {
+    let h = FNV_OFFSET
+    h = fnv_i64_le(h, a.min_z)
+    h = fnv_i64_le(h, a.max_z)
+    h = fnv_u64_le(h, a.layer_z.len())
+    for i in 0u64..a.layer_z.len() {
+        h = fnv_i64_le(h, a.layer_z[i])
+        h = fnv_i64_le(h, a.print_z[i])
+    }
+    h
+}

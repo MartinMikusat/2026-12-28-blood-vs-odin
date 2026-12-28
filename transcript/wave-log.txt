@@ -1,0 +1,1848 @@
+commit 46f9742473579f983763b2dbfefaf6f5d3256548
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 07:23:30 2026 +0100
+
+    W130: update RESULTS.md with final 8-variant x 16-mode showdown and 171/171 parity matrix
+
+ experimental/blood_slice/RESULTS.md | 86 ++++++++++++++++++++++++-------------
+ 1 file changed, 57 insertions(+), 29 deletions(-)
+
+commit 08436716a5beaab08b6493c366587416baf4eabb
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 07:16:40 2026 +0100
+
+    W130: wi_hash_ring extraction (Odin), u32/u16 literal stores in 8T gc_stream (Odin), unrolled wi_hash_pt + hoisted views (Blood)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 39 +++++++++++------
+ .../blood_slice/odin_cmp/walls_infill.odin         | 50 +++++++++++++++++++---
+ experimental/blood_slice/src/walls_infill.blood    | 43 ++++++++++++++-----
+ 3 files changed, 103 insertions(+), 29 deletions(-)
+
+commit f54425f680f3c6d71e0f71375c025146fa970a99
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 07:14:07 2026 +0100
+
+    W129: register-only fused _h gcode formatters (Odin) + flat d2 [u8] slice in parallel emitters (Blood)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 324 ++++++++++++++++++---
+ experimental/blood_slice/src/gcode_klipper.blood   |  82 +++---
+ experimental/blood_slice/src/gcode_par.blood       |   5 +-
+ experimental/blood_slice/src/tp_stream_par.blood   |   9 +-
+ 4 files changed, 328 insertions(+), 92 deletions(-)
+
+commit 59da8d54526148a67e65167b777cae9e4b3a74bf
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 07:10:26 2026 +0100
+
+    W128: materialize flat [u8; 200] d2 digit table in gcode_klipper.blood (kills 8-insn SSO discriminant check on ~60M d2.byte calls: GCODE-1T 5it BLD -705M I/-426M C/-87ms wall, 487M RSS; GCODE-8T -4.5M I; reverted Odin store->reload gc_fold_ascii +343M..+666M I; 8/8 0-ULP)
+
+ experimental/blood_slice/src/gcode_klipper.blood | 93 +++++++++++++-----------
+ 1 file changed, 51 insertions(+), 42 deletions(-)
+
+commit e2d923d935f1ba952873b3b5d152d4d776ba6846
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 07:06:11 2026 +0100
+
+    RESULTS.md: authoritative W127 8-variant x 15-mode showdown + 245MB Diaggihl + 171/171 parity + M3 8-var 0-ULP + W120-W127 progression (GCODE-1T -4.64B LLVM/-3.46B ASG/-2.10B BLD vs W119; ASG beats LLVM 2/15 & within 0.8% on 5 more; ASG-safe beats LLVM-safe 8/15; BLOOD #1 RSS 15/15, #1 wall 7/15, #1 cycles 4/15; LLVM #1 insns 13/15)
+
+ experimental/blood_slice/RESULTS.md | 70 +++++++++++++++++++++++++++++--------
+ 1 file changed, 55 insertions(+), 15 deletions(-)
+
+commit 7e58260cff2bc904f319d3c682a327efbfa36148
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:58:41 2026 +0100
+
+    W127: wrapping u8 digit scan in Blood tp_try_feed_g1_xye_fast + u32/u16 literal stores in Odin gc_stream_worker (GCODE-1T: BLD -197M I 19.16B; GCODE-8T: LLVM -5.5M I 15.90B, ASG -128M I/-20M C 16.53B, BLD -35M I/-86M C 18.69B; 8/8 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  6 +--
+ experimental/blood_slice/src/toolpath.blood        | 45 ++++++++++++----------
+ 2 files changed, 27 insertions(+), 24 deletions(-)
+
+commit 080ec1eb0740db9e6804b6bf02e0d65e989f1319
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:56:32 2026 +0100
+
+    W126: wi_s_grow_len in wi_load_ring/normals/offset_ring + #no_bounds_check wi_reverse_ring (Odin) + wrapping digit scan & non_zero_resize junctions in toolpath.odin + append_copy/peeled closing edge in walls_infill.blood (GCODE-8T: LLVM 15.99B I -141M/-36M C, ASG 16.78B I -73M/-30M C 699ms #1, BLD 18.70B I -61M C; GCODE-1T: LLVM 16.50B I -87M/-112M C, BLD 19.40B I -60M; 12/12 0-ULP)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 57 +++++++++++--------
+ .../blood_slice/odin_cmp/walls_infill.odin         | 64 ++++++++++------------
+ experimental/blood_slice/src/walls_infill.blood    | 42 ++++++++------
+ 3 files changed, 91 insertions(+), 72 deletions(-)
+
+commit cee5c184c4e2323407c6031a243768d16f52c01d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:53:46 2026 +0100
+
+    W125: bulk-copy wall_rx/ry + pre-grown mp.* wall/infill loops & wi_push_move fast path in 1T walls_infill.odin + u32/u16 literal stores in gc_emit_klipper (GCODE-1T: LLVM -1.32B I/-97M C/-10M RSS 16.46B, ASG -1.05B I/-124M C/-10M RSS 16.99B, motion_us halved ~20ms->10.7ms; reverted Blood walls_infill.blood +29M I; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        |  36 ++---
+ .../blood_slice/odin_cmp/walls_infill.odin         | 162 ++++++++++++++++++---
+ 2 files changed, 160 insertions(+), 38 deletions(-)
+
+commit f1a4232909cd464d6d2a1323efec7e8fdaee3da7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:51:28 2026 +0100
+
+    W124: bucketed SoA active-edge sweep in 1T wi_generate_motion_plan (Odin+Blood) + direct-to-out.bytes gc_emit_klipper & u16 gc_put_digits2 (Odin) (GCODE-1T: LLVM -1.94B I/-314M C 17.83B, ASG -1.58B I/-397M C 18.26B, BLD -1.96B I/-269M C 19.45B; GCODE-8T: LLVM -337M I/-125M C 16.14B, ASG -145M I/-97M C 16.78B, BLD -586M I/-71M C 18.84B; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 259 +++++++++--------
+ .../blood_slice/odin_cmp/walls_infill.odin         | 309 +++++++++++++++++----
+ experimental/blood_slice/src/walls_infill.blood    | 253 +++++++++++++----
+ 3 files changed, 585 insertions(+), 236 deletions(-)
+
+commit 5a732dfc72d6fbc7b31226aaa4f8c3c7bf5db22e
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:47:30 2026 +0100
+
+    W123: hoist tp_feed run-invariants out of tp_try_feed_g1_xye_fast (Odin+Blood) + 8x unrolled ^u64 FNV-1a in gc_flush (Odin) (GCODE-1T: LLVM -1.29B I/-116M C 19.75B, ASG -803M I/-131M C 19.66B #1 0.995x LLVM!; GCODE-8T: LLVM -655M I/-192M C 16.40B, ASG -694M I/-131M C 16.92B 295ms #1!, BLD -78M I/-54M C; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        |  36 +++++--
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 113 +++++++++++++--------
+ experimental/blood_slice/src/toolpath.blood        | 103 ++++++++++++-------
+ 3 files changed, 162 insertions(+), 90 deletions(-)
+
+commit f7f007cf0a18a87a62bd7863d445996bfde2698f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:44:31 2026 +0100
+
+    W122: witp_run_chunk SoA active-edge + pre-grown segs/hits_v (Blood) + wi_chunk_push_move_run fast path & #no_bounds_check (Odin) + m2_simplify #no_bounds_check (LLVM TPPAR-NH -58.7M I/-24.5M C, GCODE-8T -32.1M I, GCODE-1T -18.1M I; ASG TPPAR-NH -42.7M I/-15.0M C, GCODE-1T -19.5M I, GCODE-8T -71.2M C; BLD TPPAR-NH 2T -23.1M I/-47.7M C; 36/36 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin |  28 ++---
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  71 +++++++++----
+ experimental/blood_slice/src/tp_stream_par.blood   | 117 ++++++++++++++++-----
+ 3 files changed, 152 insertions(+), 64 deletions(-)
+
+commit 31c8d682f55c96e6c37387a4216b5968d14bb816
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:38:35 2026 +0100
+
+    W121: tp_flush register-resident cv2 sentinel (Odin) + narrowed immutable q_ro[head..q_total] (Blood) (GCODE-1T: LLVM -52M I/-48M C, ASG -37M I/-434M C 20.41B #1!, BLD -21M I; BLD TPPAR -32M I, Diaggihl -15M I; reverted W120 inv_vel +10M..+110M I; 18/18 0-ULP)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin | 11 ++++++-----
+ experimental/blood_slice/src/toolpath.blood     |  9 +++++----
+ 2 files changed, 11 insertions(+), 9 deletions(-)
+
+commit fff1c24dbf39ad88bc153b60537b26d3261e207d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:33:05 2026 +0100
+
+    RESULTS.md: authoritative W119 8-variant x 15-mode showdown + 245MB Diaggihl + 171/171 parity + W111-W119 progression (ASG-nb-pgolto beats LLVM-nb-lto insns 4/15 & ASG-safe beats LLVM-safe 9/15; BLOOD #1 RSS 14/15, #1 cycles 7/15, #1 DIRECT-8T insns; LLVM #1 insns 10/15)
+
+ experimental/blood_slice/RESULTS.md | 87 ++++++++++++++++++++++++++-----------
+ 1 file changed, 62 insertions(+), 25 deletions(-)
+
+commit 57a322ac657da63697cc1badf6aa74f04a143e5a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:25:30 2026 +0100
+
+    W119: m2_regions_build.{odin,blood} hoisted contour/sort/cc_* fields & #no_bounds_check (Blood rb_edge_test @inline(always) + v_idx narrow + bx_lt_ax; kept bx==px short-circuit!) + m2_simplify_vw.odin #no_bounds_check on sort/key_lt (BLD TPPAR -122M I; ASG TPPAR -13M..-44M C, SIMP-VW -30M C, SIMP-RDP -33M C; LLVM SIMP-VW -14M I, SIMP-RDP -7M I/-12M C; 15/15 0-ULP)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 296 +++++++++++++--------
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       |   8 +-
+ .../blood_slice/src/m2_regions_build.blood         |  51 ++--
+ 3 files changed, 213 insertions(+), 142 deletions(-)
+
+commit 961a273d42cf1bf614b716fb74ee30583ea9e0c5
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:22:38 2026 +0100
+
+    W118: gcode_klipper.blood single-pass hash-while-buffering gc_buf_fixed{3,5}_h + gc_emit_klipper (kills ~110M Vec.push calls; BLD GCODE-1T -784M I/-35M C 486M RSS!, GCODE-8T -490M C) + m3_boolean.odin/m3_vatti.odin #no_bounds_check, hoisted slices & ox_ab/oy_ab CSE (LLVM M3-BENCH -60M I bool_us -8.6%, ASG M3-BENCH -55M I/-179M C, ASG M3-REAL -8.5M I/-10M C #1!; 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin | 223 ++++++----
+ experimental/blood_slice/odin_cmp/m3_vatti.odin   |  95 +++--
+ experimental/blood_slice/src/gcode_klipper.blood  | 479 ++++++++++++++++++++--
+ 3 files changed, 618 insertions(+), 179 deletions(-)
+
+commit a45cf5d4fcca555734654b61e16ca429bd428472
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:13:06 2026 +0100
+
+    W117: gc_stream_worker direct-to-gc.bytes extrusion loop (eliminates 104MB line[1024]->memcpy), gc_emit_klipper direct byte stores + #no_bounds_check (Odin), gcode_klipper.blood last_f_raw/last_z_raw cache + hoisted .view_of() + gc_push_fixed5_h zero-div fast path (LLVM GCODE-8T -286M C 632ms, GCODE-1T -546M I; ASG-0559 GCODE-8T -141M I/-184M C 575ms #1!, GCODE-1T -236M I/-290M C 20.49B 0.975x LLVM #1!; BLD GCODE-1T -61M I/-73M C; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 170 ++++++++++++---------
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  44 ++++--
+ experimental/blood_slice/src/gcode_klipper.blood   |  55 ++++++-
+ 3 files changed, 170 insertions(+), 99 deletions(-)
+
+commit b96f5abc3ebac16b5cd09fdb56ca62e58e0aae4d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:10:17 2026 +0100
+
+    W116: gcode_klipper.{odin,blood} zero-div 0.00000..0.99999 fixed5 fast path + #no_bounds_check/direct fixed3 (Odin) + dropped redundant pos+24<=1024 (Blood) + pipeline_e2e_stream.odin direct byte stores & hoisted raw_data(cb) FNV-1a (LLVM GCODE-8T -1.100B I/-103M C 547ms!, GCODE-1T -227M I/-235M C; ASG-0559 GCODE-8T -442M I, GCODE-1T -136M I/-527M C 0.962x LLVM!; BLD GCODE-1T -14M..-31M I/-31M..-124M C; reverted types.odin hash_topo_geom +15.7M I; 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 222 +++++++++++++--------
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  16 +-
+ experimental/blood_slice/src/gcode_klipper.blood   |  24 ++-
+ 3 files changed, 172 insertions(+), 90 deletions(-)
+
+commit f2eb774f36282d89eaa81280ee33f7d39587fc18
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:06:02 2026 +0100
+
+    W115: wi_offset_ring hoisted eff_cap2 + #no_bounds_check (Odin+Blood; dropped first_px/py in Blood) + 8x unaligned u64 FNV-1a word load in pipeline_e2e_stream.odin (BLD GCODE-1T -171M I/-387M C, GCODE-8T -88M I, TPPAR -19M I/-32M C; LLVM GCODE-8T -337M I/-479M C, E32-8T -40M I, TPPAR -42M I/-53M C; ASG-0559 GCODE-1T -67M I/-66M C, E32-8T -33M I; reverted fused_e32_par.odin +46M..+98M I; 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 23 +++---
+ .../blood_slice/odin_cmp/walls_infill.odin         | 95 +++++++++++-----------
+ experimental/blood_slice/src/walls_infill.blood    | 10 +--
+ 3 files changed, 61 insertions(+), 67 deletions(-)
+
+commit dacc7629476642626e5ea0df80bdafe6a4b0c667
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 06:01:44 2026 +0100
+
+    W114: tp_flush dead abs/max + cruise_d==0 fdiv skip (Odin+Blood), toolpath.odin unrolled G1 xye fast parser + tp_feed inner loop, pipeline_e2e_stream.odin tp_par_worker O(1) run cursors + #no_bounds_check (LLVM GCODE-8T -995M I/-675M C, GCODE-1T -466M I, TPPAR-SU -92M I; ASG-0538 GCODE-8T -675M I/-340M C, GCODE-1T -389M I 0.944x LLVM!; BLD GCODE-8T -106M I, GCODE-1T -36M I, TPPAR-BE -16M I; reverted tp_stream_par.blood witp_tp_worker LTO cliff +218M..+660M I; 30/30 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 284 +++++++++++++++++----
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  77 +++---
+ experimental/blood_slice/src/toolpath.blood        |  12 +-
+ 3 files changed, 289 insertions(+), 84 deletions(-)
+
+commit b2af243543641482307e8bfa47a4024342099e3f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:54:04 2026 +0100
+
+    W113: fused_e32_par.odin e32p_topo_range/cluster #no_bounds_check (topo_us LLVM 29.1->25.2ms, ASG 29.7->26.0ms; TPPAR LLVM -21M I, ASG -265M C), m3_vatti_types.odin #force_inline v_find_edge_start/v_emit_run & sort #no_bounds_check (ASG M3-BENCH -10M I), types.odin unrolled fnv_u32_le/fnv_u64_le + hash_topo_geom #no_bounds_check (reverted m3_boolean.blood b_winding_both +350M I; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 38 +++++++----
+ .../blood_slice/odin_cmp/m3_vatti_types.odin       | 25 +++++--
+ experimental/blood_slice/odin_cmp/types.odin       | 77 ++++++++++++----------
+ 3 files changed, 84 insertions(+), 56 deletions(-)
+
+commit 32eb91c58e38f011ffe9f2615de840a53c983b23
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:50:23 2026 +0100
+
+    W112: fused_e2e32.blood immutable narrowing (BLD TPPAR -109M I/-222M C, 79.4ms #1!), fused_e2e.blood flattened hash_topo_geom (BLD GCODE-8T -82M I/-322M C, 662ms #1!), m3_vatti.odin hoists & #no_bounds_check (LLVM M3-BENCH -19M I, ASG M3-REAL vatti 3.62->2.70ms; ASG-0538 TPPAR 44.44B beats LLVM 44.50B!; 12/12 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m3_vatti.odin |  97 ++++++++-------
+ experimental/blood_slice/src/fused_e2e.blood    | 157 ++++++++++++++++++++----
+ experimental/blood_slice/src/fused_e2e32.blood  |  38 +++---
+ 3 files changed, 212 insertions(+), 80 deletions(-)
+
+commit 0fbcb3aa0731f1cedf1e1e82965f15cf4e11422a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:45:36 2026 +0100
+
+    W111: 8x sequential FNV-1a unroll in GCODE-8T (ASG-0538 -1.51B I/-343M C #1 485ms!, BLD -1.45B I, LLVM -934M I) + fused_e32_par.blood pchunks_s narrowing & is_new dedup (kept branchless & probe mask; BLD TPPAR -16M I/-71M C, E32-8T -35M C; ASG-0538 TPPAR 29.92B beats LLVM 29.93B!; 12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 21 +++++++++++--
+ experimental/blood_slice/src/fused_e32_par.blood   | 28 +++++++++++-------
+ experimental/blood_slice/src/tp_stream_par.blood   | 34 +++++++++++++++++++---
+ 3 files changed, 66 insertions(+), 17 deletions(-)
+
+commit 5db6201e5723054ff6da5998e78eede481211659
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:42:05 2026 +0100
+
+    W110 RESULTS.md: record 8-variant x 15-mode showdown (120/120 0-ULP, BLOOD-pgolto #1 cycles 9/15 & RSS 15/15 & ALL-4 GCODE-1T, ASG-NEW beats LLVM insns on 3 modes incl. 0.985x SIMP-RDP & #1 GCODE-8T 592ms), W103-W110 wins
+
+ experimental/blood_slice/RESULTS.md | 65 ++++++++++++++++++++++++++-----------
+ 1 file changed, 46 insertions(+), 19 deletions(-)
+
+commit 1bcf507c7042ef122b5055e8de5cf88e52235abf
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:34:12 2026 +0100
+
+    W110: @inline(always) remaining hot Blood helpers — gcode_klipper.blood (GCODE-1T -4.62B I/-1.08B C #1 ALL metrics 72.42B vs LLVM 74.00B I & 19.30B vs 22.56B C!, GCODE-8T -806M I), toolpath.blood, tp_stream_par.blood gc_wi_prefix/gc_wi_move (kept witp_submit_chunk @inline after isolating +407M I on TPPAR-NOHASH; 10/10 0-ULP)
+
+ experimental/blood_slice/src/gcode_klipper.blood | 12 ++++++------
+ experimental/blood_slice/src/toolpath.blood      | 10 +++++-----
+ experimental/blood_slice/src/tp_stream_par.blood |  4 ++--
+ 3 files changed, 13 insertions(+), 13 deletions(-)
+
+commit 44151742ab86d22c6b032861b17663cee012c8d0
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:29:14 2026 +0100
+
+    W109: @inline(always) sweep from symbolized Blood W108 profiles — gc_buf_fixed3/5 (GCODE-8T -2.37B I/-707M C, 682ms!), m3_boolean/m3_vatti (M3-BENCH -890M I/-302M C vatti -28.4%, M3-REAL -275M I/-118M C #1 0.56B C vs LLVM 0.74B!), walls_infill.blood narrowing (TPPAR -121M C; 15/15 0-ULP)
+
+ experimental/blood_slice/src/gcode_klipper.blood |  4 +-
+ experimental/blood_slice/src/m3_boolean.blood    | 60 ++++++++++++++++--------
+ experimental/blood_slice/src/m3_vatti.blood      | 45 +++++++++++-------
+ experimental/blood_slice/src/walls_infill.blood  | 24 ++++++----
+ 4 files changed, 87 insertions(+), 46 deletions(-)
+
+commit a56d2baa585b29aec41062e8d34c01c33ae23a98
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:25:41 2026 +0100
+
+    W108: s_point_in_poly_{in,out} peel + straddle o==0 fold, s_same_containment early-exit hoist, s_all_loops_sweep peeled closing edge (ASG SIMP-VW -1.08B I/-220M C, SIMP-RDP -875M I 75.68B BEATS LLVM 76.77B!; LLVM SIMP-RDP -524M I/-539M C; BLD SIMP-VW #1 C 27.43B; 12/12 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 50 +++++++++++++-------
+ .../blood_slice/odin_cmp/m2_simplify_types.odin    | 54 ++++++++++------------
+ experimental/blood_slice/src/m2_simplify.blood     | 53 ++++++++++++---------
+ 3 files changed, 87 insertions(+), 70 deletions(-)
+
+commit dd207de01c2ac1dcf9a4b54dc3f1d71c5927818c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:22:42 2026 +0100
+
+    W107: symbolized Blood --symbols wave — @inline(always) VW heap + tp_submit_move_planar_fast, s_same_containment early-exit hoist, s_point_in_poly_{in,out} peel, rb_point_in_path o==0 fold, tp_flush reserve/hoists (SIMP-VW -4.52B I/-804M C #1 C & wall!, SIMP-RDP -2.99B I/-373M C #1 C & wall!, GCODE-8T -1.27B I #1 wall!, TPPAR-NOHASH -1.13B I #1 wall!; 20/20 0-ULP)
+
+ .../blood_slice/src/m2_regions_build.blood         |  21 ++--
+ experimental/blood_slice/src/m2_simplify.blood     | 128 +++++++++++++++------
+ experimental/blood_slice/src/toolpath.blood        |  53 ++++++---
+ 3 files changed, 148 insertions(+), 54 deletions(-)
+
+commit 56e9f56ded8a2abae73ee2ec8741b0ba4692065f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:18:38 2026 +0100
+
+    W106: rb_point_in_path straddle o==0 fold + above_first + rb_par_worker slice hoists (TPPAR-NOHASH: LLVM -70M I/-134M C/regions 8.16->6.40ms, ASG -109M C/regions 6.99->6.39ms; reverted tp_stream_par.blood SoA +202M..+211M I & pipeline_e2e_stream.odin hoists +109M/+242M I; 18/18 0-ULP)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 49 +++++++++++++++-------
+ 1 file changed, 35 insertions(+), 14 deletions(-)
+
+commit 1700c5211b746538a3b99c22dee21b629e97bd4f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:14:08 2026 +0100
+
+    W105: fuse i64 signed-area into Odin wi_load_ring (-50M I), walls_infill_par.odin contiguous SoA active-edge sweep arrays, Blood fused_e32_par.blood hoisted bounds/constants (E32-8T -60M I/-142M C; reverted m2_regions_build.odin +399M I/+281M C on LLVM; 24/24 0-ULP)
+
+ .../blood_slice/odin_cmp/walls_infill.odin         | 42 ++++++---
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 69 +++++++++------
+ experimental/blood_slice/src/fused_e32_par.blood   | 99 ++++++++++++++--------
+ 3 files changed, 140 insertions(+), 70 deletions(-)
+
+commit 6e03123fe309f757c4a881d918aed323a5983a7a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:09:09 2026 +0100
+
+    W104: hoist s_vw_chord_exceeds len_sq/limit_lsq + wrap-free p<q split + Blood slice narrowing (BLD SIMP-VW -601M I/-112M C, SIMP-RDP -484M I/-239M C; LLVM SIMP-VW -186M C), fused i64 area in Blood wi_load_ring (TPPAR -142M I, 90.1ms!), walls_infill.odin #no_bounds_check + peel v0 (ASG TPPAR -198M I, SIMP-RDP 38.53B beats LLVM 38.81B; 24/24 0-ULP)
+
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 216 ++++++++++++++++-----
+ .../blood_slice/odin_cmp/walls_infill.odin         |  60 ++++--
+ experimental/blood_slice/src/m2_simplify.blood     | 155 +++++++++------
+ experimental/blood_slice/src/walls_infill.blood    |  25 ++-
+ 4 files changed, 319 insertions(+), 137 deletions(-)
+
+commit 5c4fb945df70f93f50265ae6b756bd87a36c789c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 05:04:59 2026 +0100
+
+    W103: port FtVlink + key-decoded ft_pack_verts to Blood (FUSED-8T topo_us 35.0->19.5ms, wall 3.40->2.70s), fused_e32_par.odin #no_bounds_check + hoisted bounds (E32-8T: LLVM -29M I/-209M C, ASG -131M I/-267M C; reverted toolpath.odin cv_cache +270M..+393M I; 30/30 0-ULP)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        |  55 +++-
+ experimental/blood_slice/src/fused_topo.blood      | 287 ++++++++++++++-------
+ 2 files changed, 238 insertions(+), 104 deletions(-)
+
+commit 88d2e969b30b9a8fc6ee739e3f4505d56fba7bc8
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:53:03 2026 +0100
+
+    W102 RESULTS.md: record 8-variant x 15-mode showdown (120/120 0-ULP, BLOOD-pgolto #1 cycles 7/15 & RSS 15/15, ASG-NEW 02:14 + F17 -pgo:use #1 GCODE-8T 6.33B C & 1.001x LLVM SIMP-RDP, LLVM #1 insns 14/15), W97-W102 wins
+
+ experimental/blood_slice/RESULTS.md | 61 +++++++++++++++++++++++++------------
+ 1 file changed, 42 insertions(+), 19 deletions(-)
+
+commit a8c6153b9a36e9d897f5772079bceb9cd9be4169
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:47:29 2026 +0100
+
+    W102: port branchless E32Vlink clustering + 1-load contour walk + key-decoded pack_verts to Blood (E32-8T 2.36B C #1 -15.4%, E32-1T 2.24B C #1 -12.3%, TPPAR -399M C!), fused_topo.odin (LLVM -145M C, ASG-NEW topo 6.79ms #1), Blood tp_stream_par run cursors (reverted Odin pipeline_e2e_stream cursor +51M I/+16ms; 15/15 0-ULP)
+
+ experimental/blood_slice/odin_cmp/fused_topo.odin | 286 +++++++++------
+ experimental/blood_slice/src/fused_e2e32.blood    | 401 +++++++++++-----------
+ experimental/blood_slice/src/fused_e32_par.blood  | 104 +++---
+ experimental/blood_slice/src/tp_stream_par.blood  | 117 ++++++-
+ 4 files changed, 536 insertions(+), 372 deletions(-)
+
+commit ef0eba1614069f986739ea3513891fa64b56233f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:42:40 2026 +0100
+
+    W101: branchless E32P_Vlink clustering + 1-load contour walk + key-decoded pack_verts in fused_e32_par.odin (-148 LOC!) + tp_submit_move_planar_fast hoists (E32-8T: LLVM -388M C/-13.7%, ASG -314M C/-10.2%; TPPAR: ASG -452M C/-8.2% #1 wall 91.5ms, LLVM -340M C/99.3ms sub-100ms!; 15/15 0-ULP)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 504 ++++++++-------------
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  47 +-
+ experimental/blood_slice/src/toolpath.blood        |  28 +-
+ experimental/blood_slice/src/walls_infill.blood    |  19 +-
+ 4 files changed, 242 insertions(+), 356 deletions(-)
+
+commit 0ebc4c4e35c9c427e5bdee33491da4c642a8dff1
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:38:14 2026 +0100
+
+    W100: M3 i64 split-point/div/sweep/quicksort in Blood (M3-BENCH -114M I, vatti -8.6%; M3-REAL -40M I) & Odin m3_boolean.odin (-24M/-13M C), tp_stream_par.blood pre-grown inf_n writes & m2_simplify_{vw,types}.odin -226 LOC dead code cleanup (12/12 0-ULP)
+
+ .../blood_slice/odin_cmp/m2_simplify_types.odin    |  86 +++--------
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 161 +-------------------
+ experimental/blood_slice/odin_cmp/m3_boolean.odin  | 121 ++++++++++-----
+ experimental/blood_slice/src/m3_boolean.blood      |  70 +++++++--
+ experimental/blood_slice/src/m3_vatti.blood        | 162 ++++++++++++++++++---
+ experimental/blood_slice/src/tp_stream_par.blood   |  73 +++++++---
+ 6 files changed, 355 insertions(+), 318 deletions(-)
+
+commit 374957b13e9ff16be9e2f66ff2dd7a88528cd1bf
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:34:26 2026 +0100
+
+    W99: port W98 lazy VW heap, fused RDP, packed min_x sort & fused emit area to odin_cmp/m2_simplify.odin + wi_grow_len/cfg ptr in walls_infill_par.odin + in-place bcnt/cur_ab in fused_e2e32.blood (LLVM VW -561M I/-474M C, ASG VW -898M I, ASG RDP -520M I #1 overall 19.61B/6.95B C!; reverted Blood GCODE-1T buf rewrite +70M I; 18/18 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 385 +++++++++++++++++----
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 160 ++++++---
+ experimental/blood_slice/src/fused_e2e32.blood     |  24 +-
+ 3 files changed, 447 insertions(+), 122 deletions(-)
+
+commit defba8ffbe27b8dfb4274b98191ff84896b0c262
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:29:43 2026 +0100
+
+    W98: Claude algorithmic m2_simplify.blood overhaul (lazy VW heap, fused RDP farthest+keep, packed min_x sort, fused emit area) + m2_simplify.odin hoists + fused_e32_par.blood bulk fill/2-pass counts (BLOOD SIMP-VW -2.00B I/-482M C #1 wall 126ms, SIMP-RDP -1.14B I #1 C 7.16B, ASG RDP -232M I, 12/12 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 176 +++++---
+ experimental/blood_slice/src/fused_e32_par.blood   |  19 +-
+ experimental/blood_slice/src/m2_simplify.blood     | 500 ++++++++++++++-------
+ 3 files changed, 454 insertions(+), 241 deletions(-)
+
+commit e5248c14d1ad52a52cadb152b1d1cacd2c5d6a23
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:24:41 2026 +0100
+
+    W97: bulk m2_simplify_par.blood fill/copy/rebase, rb_point_in_path !above_a&&by==py + above_b (Odin+Blood), wi_offset_ring Raw_Dynamic_Array.len shrink & branch removal (BLOOD SIMP-VW -985M I, ASG TPPAR -283M I, BLOOD -218M I, LLVM -142M I, 0-ULP)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     |  14 +--
+ .../blood_slice/odin_cmp/walls_infill.odin         |  24 ++---
+ .../blood_slice/src/m2_regions_build.blood         |  16 +--
+ experimental/blood_slice/src/m2_simplify_par.blood | 120 +++++++++++++--------
+ experimental/blood_slice/src/walls_infill.blood    |   9 +-
+ 5 files changed, 107 insertions(+), 76 deletions(-)
+
+commit d3c287ca5bc033b7fa8e89cd36c9af48c4eacf17
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:20:48 2026 +0100
+
+    W96 RESULTS.md: record 7-variant x 15-mode showdown (105/105 0-ULP, BLOOD-pgolto #1 DIRECT-8T 18.54B I/6.68B C/540M & GCODE-1T 21.89B I, LLVM GCODE-8T 19.07B I, ASG 20.00B I), W90-W96 wins & Diaggihl 245MB stress test
+
+ experimental/blood_slice/RESULTS.md | 60 +++++++++++++++++++++++++++++--------
+ 1 file changed, 47 insertions(+), 13 deletions(-)
+
+commit 8c89caef8a313b8047131eea76e5cb965220cd32
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:15:20 2026 +0100
+
+    W96: rigid G1 X<d>.<3> Y<d>.<3> E<d>.<5>\n fast parser + planar fast path in tp_feed (Odin+Blood), Blood gc_buf_fixed3/5 BCE fast paths & fused L2-hot hash+tp_feed (GCODE-8T: BLOOD -5.35B I/-741M C #1 wall 755ms, LLVM -2.90B I, ASG -2.59B I; GCODE-1T: BLOOD -3.23B I #1 wall, LLVM -1.92B I, ASG -1.70B I #1 insns; 0-ULP)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin  | 123 +++++++++++++++++++++++
+ experimental/blood_slice/src/gcode_klipper.blood |  92 +++++++++++++++++
+ experimental/blood_slice/src/toolpath.blood      | 121 ++++++++++++++++++++++
+ experimental/blood_slice/src/tp_stream_par.blood |  29 ++++--
+ 4 files changed, 355 insertions(+), 10 deletions(-)
+
+commit d5a7233adef4faf22b9dd718f7fa35a691fe7485
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:11:33 2026 +0100
+
+    W95: WiMoveRun.layer + zero-copy GCODE-8T emit_runs across Odin (LLVM -675M I/-97M RSS, ASG -1.35B I/-104M RSS) & Blood run_wi_gcode_stream_par (-1.09B I/-35M RSS) + Blood tp_flush/planar_fast (-28M I), 0-ULP byte-identical
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 161 ++++++-
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  29 +-
+ experimental/blood_slice/src/pipeline_e2e.blood    |  10 +
+ experimental/blood_slice/src/toolpath.blood        |  23 +-
+ experimental/blood_slice/src/tp_stream_par.blood   | 523 ++++++++++++++++++++-
+ 5 files changed, 696 insertions(+), 50 deletions(-)
+
+commit 8b8e2b927eef368ff739ae2b3797926a5bec06ed
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:06:58 2026 +0100
+
+    W94: Blood DIRECT-8T zero-copy run_wi_direct_stream_par (14.95B->11.91B I, #1 cycles 4.56B, #1 wall 543ms, #1 RSS 532M!), Odin tp_flush/planar_fast clamps & reloads, fused_e32_par in-place bcnt & cur_ab, Blood walls_infill_par hoists & closing-edge peel (LLVM TPPAR -168M I, ASG TPPAR -104M I, 24/24 0-ULP)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 108 ++++++---
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  40 +++-
+ experimental/blood_slice/src/pipeline_e2e.blood    |   8 +-
+ experimental/blood_slice/src/tp_stream_par.blood   | 243 +++++++++++++--------
+ .../blood_slice/src/walls_infill_par.blood         |  69 ++++--
+ 5 files changed, 308 insertions(+), 160 deletions(-)
+
+commit edec88b565e3dd3b74c4935dcbb48da0a9b54062
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 04:01:08 2026 +0100
+
+    W93: widen G-code line buf 512->1024 (flush 224->864), cache last_f_raw/last_z_raw in G-code emitters, inline gc_buf_str & reorder tp_direct_submit (BLOOD GCODE-8T -214M I, ASG -152M C/-70ms gcode_us, LLVM -183ms gcode_us, 0-ULP)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 23 +++++++++++---
+ experimental/blood_slice/odin_cmp/gcode_par.odin   | 23 +++++++++++---
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 36 +++++++++++++++++-----
+ experimental/blood_slice/src/gcode_klipper.blood   |  9 +++---
+ experimental/blood_slice/src/gcode_par.blood       | 23 +++++++++++---
+ experimental/blood_slice/src/toolpath.blood        | 14 +++++----
+ 6 files changed, 95 insertions(+), 33 deletions(-)
+
+commit 4a913e7f302aabb25f40c8c0c8469c14ee1d1554
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:57:26 2026 +0100
+
+    W92: lazy start_v tie-break in fused_topo (Odin+Blood) + fix Blood wi_compute_edge_normals -dy/l 1-ULP parity on snakeman_high.stl (LLVM -54M I/-14M C, ASG -43M C, BLOOD -18M C, 0-ULP)
+
+ experimental/blood_slice/odin_cmp/fused_topo.odin | 20 ++++++----------
+ experimental/blood_slice/src/fused_topo.blood     | 28 +++++++++++------------
+ experimental/blood_slice/src/walls_infill.blood   | 10 ++++----
+ 3 files changed, 25 insertions(+), 33 deletions(-)
+
+commit b205679d606c26b1e965952a39c6010927a698e1
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:54:05 2026 +0100
+
+    W91: s_all_loops_sweep & sp_worker/merge hoists (Odin+Blood) + Blood DIRECT-8T mp_* view hoist & walls_infill_par flip_dir/rolling (u0,v0) (LLVM RDP -281M/VW -137M I, ASG RDP -150M/VW -98M I, 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin |  25 ++-
+ .../blood_slice/odin_cmp/m2_simplify_par.odin      | 227 ++++++++++++++-------
+ experimental/blood_slice/src/m2_simplify_par.blood | 106 +++++++---
+ experimental/blood_slice/src/pipeline_e2e.blood    |   8 +-
+ .../blood_slice/src/walls_infill_par.blood         |  52 +++--
+ 5 files changed, 289 insertions(+), 129 deletions(-)
+
+commit dd8952c2c69c87ae47f840ee589eb4feccc688ed
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:50:28 2026 +0100
+
+    W90: unroll 4-ary s_vw_heap_sift_down, inline s_sort_* quicksort, s_emit_layer_paths bulk copy & s_all_loops_sweep hoists across Odin+Blood + VW PGO training (LLVM VW -633M/RDP -297M I, ASG VW -559M/RDP -206M I, 0-ULP)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin |  53 ++++---
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 165 ++++++++++++++-------
+ experimental/blood_slice/src/m2_simplify.blood     |  85 ++++++++---
+ 3 files changed, 209 insertions(+), 94 deletions(-)
+
+commit 1ee99611675ab6d6ade36de0d4a2af528cf5914b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:46:20 2026 +0100
+
+    W89 RESULTS.md: record 7-variant x 15-mode showdown (LLVM Su 15.62B I, ASG 16.05B I / BE 4.51B I #1, BLOOD 17.63B I / 493M RSS #1, 0 mismatches), W76-W89 wins, hw_round_f64 & TP_LOOKAHEAD_FLUSH_TIME findings
+
+ experimental/blood_slice/RESULTS.md | 66 +++++++++++++++++++++++++++----------
+ 1 file changed, 48 insertions(+), 18 deletions(-)
+
+commit fce9cebeca1ac5a44a3bc0d7e6d7569bc77f53fa
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:40:44 2026 +0100
+
+    W89: TP_LOOKAHEAD_FLUSH_TIME=1.000s + rolling cur_s_v2 in tp_flush across Odin+Blood (LLVM Su -147M I / -160M C to 15.68B I, BE 2.29B I, Salty 95M -87M I, SuH 160M -49M I; ASG Su 16.11B I, BE 2.31B I; 0-ULP)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin | 8 +++++---
+ experimental/blood_slice/src/toolpath.blood     | 8 +++++---
+ 2 files changed, 10 insertions(+), 6 deletions(-)
+
+commit cfeb93683ed4c32aba458956d93d1236193bcc65
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:37:50 2026 +0100
+
+    W88: tp_submit_move_planar_fast (hoisted run-invariants + 2D junction) across Odin+Blood + emit_runs on full-hash tp-par (LLVM Su 15.76B I / -1.20B I, full-hash -2.13B I / -102M RSS, BE 2.30B I; ASG Su 16.19B I, full-hash -2.27B I / -99M RSS, BE 2.33B I; 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  29 +++--
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 120 +++++++++++++++++++++
+ experimental/blood_slice/src/toolpath.blood        | 106 ++++++++++++++++++
+ experimental/blood_slice/src/tp_stream_par.blood   |  26 ++++-
+ 4 files changed, 270 insertions(+), 11 deletions(-)
+
+commit 7df30c3e159e469ac9c1594cabffe3ceb7dd7b97
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:34:59 2026 +0100
+
+    W87: port WiMoveRun + tp_submit_move_planar_d to Blood (Su -2.02B I / -739M C / 496M RSS #1!, BE -285M I / 14.0ms #1!, 0-ULP exact, safe)
+
+ experimental/blood_slice/src/toolpath.blood      |  89 +++++++++++
+ experimental/blood_slice/src/tp_stream_par.blood | 180 ++++++++++++++---------
+ 2 files changed, 202 insertions(+), 67 deletions(-)
+
+commit 08007cb4a876bccfd17dc6db29080bff9846b3ad
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:32:33 2026 +0100
+
+    W86: Wi_Move_Run + tp_submit_move_planar_d in Odin (drops mp_z/f/kind/layer & 3.54M fsqrt; LLVM Su -848M I / -433M C / -101M RSS, BE 13.47ms; ASG Su -1.53B I / -762M C / 523M RSS #1, BE 2.495B I #1!) + Blood e32_pack_verts/remap & wi_compute_edge_normals peel (0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 149 +++++++++++++++------
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  98 ++++++++++++++
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 137 +++++++++++++++++--
+ experimental/blood_slice/src/fused_e2e32.blood     |  14 +-
+ experimental/blood_slice/src/walls_infill.blood    |  20 ++-
+ 5 files changed, 360 insertions(+), 58 deletions(-)
+
+commit 19939e4c21e9624e33f174dc0f9f4a8a0fd7de52
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:28:29 2026 +0100
+
+    W85: bh_fill + Raw_Dynamic_Array.len shrink in walls_infill_par + tp_direct_submit dominant-branch reorder & lf/lfr hoist + Blood e32_p2_range/cluster slice hoists (LLVM Su 5.70B C, ASG Su 6.12B C, BLOOD Su 5.999B C / 95.0ms, 0-ULP)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 28 ++++++++-----
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 18 ++++----
+ experimental/blood_slice/src/fused_e32_par.blood   | 48 +++++++++++++---------
+ 3 files changed, 55 insertions(+), 39 deletions(-)
+
+commit 3bb002b44ec7bb61b23433b5d05ebd606e18f320
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:23:34 2026 +0100
+
+    W84: replace 41 math.round() calls with hardware hw_round_f64 (fcvtas on LLVM, frinta+fcvtzs on ASG; -1.04B I tp-par, -2.34B I gcode-8T, -1.15B I direct-8T, -818M I gcode-1T, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        |  9 ++++----
+ experimental/blood_slice/odin_cmp/gcode_par.odin   |  9 ++++----
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 22 ++++++++++----------
+ experimental/blood_slice/odin_cmp/types.odin       | 10 +++++++++
+ .../blood_slice/odin_cmp/walls_infill.odin         | 24 +++++++++++-----------
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 20 +++++++++---------
+ 6 files changed, 51 insertions(+), 43 deletions(-)
+
+commit 3ff348859cdfa161e1dc34da990d85d12c189df5
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:21:48 2026 +0100
+
+    W83: hoist flip_dir & roll (u0,v0)/warm-up in tp_stream_par.blood + cv_cache_v2 in toolpath.blood (-219M I Su, -60M I BE, 0-ULP)
+
+ experimental/blood_slice/src/toolpath.blood      | 17 +++++-
+ experimental/blood_slice/src/tp_stream_par.blood | 71 ++++++++++++++----------
+ 2 files changed, 57 insertions(+), 31 deletions(-)
+
+commit c28602307fed80dcffc0da6b1af6c6be9b21eff2
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:16:23 2026 +0100
+
+    W82: hoist q_ro/jns_m slice views in Blood tp_flush (-257M I Su, -35M I benchy, 0-ULP)
+
+ experimental/blood_slice/src/toolpath.blood | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+commit 7c73a29ae4aaf0e7e15baf363ec3dd69020fdb3d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:11:25 2026 +0100
+
+    blood_slice: W81 lazy start_v tie-break in pure-deg2 loop walkers (Odin+Blood, 860x fewer seg_ab gathers) + #no_bounds_check e32p_remap_and_adj (ASG Su 18.36B I / 5.95B C #1!, LLVM E32-1T -211M/8T -155M I, Blood E32-1T 5.41B I #1 / Su -187M I sub-21B!, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 34 ++++----
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 97 +++++++++++-----------
+ experimental/blood_slice/odin_cmp/fused_par.odin   | 28 +++----
+ experimental/blood_slice/src/fused_e2e32.blood     | 26 +++---
+ experimental/blood_slice/src/fused_par.blood       | 21 +++--
+ 5 files changed, 110 insertions(+), 96 deletions(-)
+
+commit 3c4ad4690843e3d5b5c387dd7d8658cd51668bc4
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:06:30 2026 +0100
+
+    blood_slice: W80 peel wi_compute_edge_normals + hoist flip_dir & rolling (u0,v0) in walls_infill_par + Blood undirected rb_point_in_path & quicksort + Blood tp_flush prev_end_v cache + tp_stream_par reserves/peel (LLVM Su -299M I to 18.65B #1 / BE -202M I, ASG Su -252M I / BE -115M I to 5.27B #1, Blood tp_us 44.3->36.7ms, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/walls_infill.odin         |  33 +++--
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  57 ++++++--
+ .../blood_slice/src/m2_regions_build.blood         | 143 +++++++++++----------
+ experimental/blood_slice/src/toolpath.blood        |   8 +-
+ experimental/blood_slice/src/tp_stream_par.blood   |  20 ++-
+ 5 files changed, 161 insertions(+), 100 deletions(-)
+
+commit 2840b83cfd966ecb15a296938bc2b1ad2e3250a2
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 03:02:59 2026 +0100
+
+    blood_slice: W79 branchless fused shoelace area in wi_offset_ring + bitwise chk wi_ring_signed_area (Odin+Blood) + geometric wi_grow_len (ASG Su -190M I to 18.83B #1 / BE -61M I to 5.30B #1, Blood Su -288M I to 21.11B / 573M RSS #1, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/walls_infill.odin         | 39 +++++++---
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 83 ++++++++++++----------
+ experimental/blood_slice/src/walls_infill.blood    | 47 +++++++-----
+ 3 files changed, 102 insertions(+), 67 deletions(-)
+
+commit e89b55631f73dbd22bf1c55836014e4be589a31d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:59:04 2026 +0100
+
+    blood_slice: W78 O(n_segs+n_scan+n_hits) active-edge scanline infill sweep (Odin+Blood) + tp_flush prev_end_v fsqrt cache & dead branch removal (LLVM Su -1.93B I to 18.93B #1, ASG Su -2.09B I / BE 5.38B #1, Blood Su -2.07B I to 94.8ms #1 / BE 13.6ms 73.7 FPS #1, infill 5.3-7.8x faster, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  13 ++-
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  82 ++++++++++++--
+ experimental/blood_slice/src/tp_stream_par.blood   | 119 +++++++++++++++------
+ .../blood_slice/src/walls_infill_par.blood         | 119 +++++++++++++++------
+ 4 files changed, 249 insertions(+), 84 deletions(-)
+
+commit 6363ea32bda28f9e81cc622f42d6f2eba48dfda0
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:56:11 2026 +0100
+
+    blood_slice: W77 undirected rb_point_in_path fast path + wi_par_worker mp raw-len & peeled closing edge + Blood @inline tp_direct_submit & peeled wall loop (LLVM Su -230M I to 20.89B #1 sub-21B!, ASG BE 5.62B I #1, Blood Su -100M I/-104M C / BE 1.79B C #1, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 75 +++++++++++++++++++---
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 54 ++++++++++++++--
+ experimental/blood_slice/src/toolpath.blood        |  2 +
+ experimental/blood_slice/src/tp_stream_par.blood   | 19 ++++--
+ 4 files changed, 132 insertions(+), 18 deletions(-)
+
+commit f1438b23ab6f16295f5edc1233c349d3b48921c7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:53:25 2026 +0100
+
+    blood_slice: W76 tp_submit_move direct slot ptr + fused cold branch + tp_direct_submit f_raw cache & hoisted mp slices + wi_par_worker seg/hits non_zero_resize + wi_offset_ring skip clear + Blood tp_stream_par mp views (LLVM Su -636M I to 21.07B #1 / BE -194M I, ASG BE 5.62B I #1, Blood Su -170M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  42 ++++++---
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  54 ++++++-----
+ .../blood_slice/odin_cmp/walls_infill.odin         |  29 ++++--
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 105 +++++++++++++++------
+ experimental/blood_slice/src/tp_stream_par.blood   |   8 +-
+ 5 files changed, 158 insertions(+), 80 deletions(-)
+
+commit 993476287da1572ff194e89220893e281a348f16
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:49:23 2026 +0100
+
+    blood_slice: W75 update RESULTS.md with 7-variant x 15-mode Safe-vs-MaxOpt showdown (105 runs, 0 mismatches) and stress-scale parity (SaltyMcCreedy 95M, Su_High 160M)
+
+ experimental/blood_slice/RESULTS.md | 61 +++++++++++++++++++++++++------------
+ 1 file changed, 42 insertions(+), 19 deletions(-)
+
+commit 4373744fd462cdc50f927330396e8d732b68b16b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:44:21 2026 +0100
+
+    blood_slice: W75 #force_inline/@inline simplify predicates + peel point-in-poly closing edge + hoist Blood simplify ctx views + simplify_par pre-reserves (LLVM RDP -247M/VW -217M I, ASG RDP -141M I to 23.74B #1, Blood RDP -468M I / VW -7.5ms simp / -41M RSS, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_simplify_par.odin      |  18 +-
+ .../blood_slice/odin_cmp/m2_simplify_types.odin    | 110 +++++--
+ experimental/blood_slice/src/m2_simplify.blood     | 341 +++++++++++++--------
+ experimental/blood_slice/src/m2_simplify_par.blood |  14 +
+ 4 files changed, 330 insertions(+), 153 deletions(-)
+
+commit 66865c76a1ad449a7169efe8c631f92d1c34f410
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:39:26 2026 +0100
+
+    blood_slice: W74 median-of-3 quicksort for m2_simplify path/edge sorts + hoist ctx slices in sweep/VW/topology (LLVM VW -660M/RDP -193M I, ASG RDP -347M I to 24.11B #1, Blood RDP -968M/VW -931M I / 53.8ms simp #1, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 274 ++++++++++-------
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 327 ++++++++++-----------
+ experimental/blood_slice/src/m2_simplify.blood     | 284 +++++++++---------
+ 3 files changed, 466 insertions(+), 419 deletions(-)
+
+commit dedf1b61c234408b93e048cf540d7a409b3f3ee4
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:35:55 2026 +0100
+
+    blood_slice: W73 batched 512B G-code flushes (Blood gcode_par, Odin gcode_klipper + stream) + Blood walls_infill_par append_copy (LLVM GCODE-1T -609M/8T -1.03B I, ASG GCODE-1T -723M/8T -417M/TPPAR -120M I, Blood DIRECT-8T -1.74B/GCODE-8T -535M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 14 ++++--
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 57 +++++++++++++++++-----
+ experimental/blood_slice/src/gcode_klipper.blood   |  8 +--
+ experimental/blood_slice/src/gcode_par.blood       | 14 ++++--
+ .../blood_slice/src/walls_infill_par.blood         |  7 +--
+ 5 files changed, 70 insertions(+), 30 deletions(-)
+
+commit 341b7083c0ef79b12a00fa529cd53a46698440b2
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:32:25 2026 +0100
+
+    blood_slice: W72 inline int_part<1000 G-code fixed3/fixed5/u64 + batched 512B gcode_par flush + hoist slices + Blood walls_infill_par reserves (LLVM GCODE-1T -1.27B I / 8T -1.05B I, ASG GCODE-8T 26.04B I #1!, Blood GCODE-1T -791M I to 26.75B #1!, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 117 ++++++++++++----
+ experimental/blood_slice/odin_cmp/gcode_par.odin   |  35 +++--
+ experimental/blood_slice/src/gcode_klipper.blood   | 148 ++++++++++++++++-----
+ .../blood_slice/src/walls_infill_par.blood         |   7 +-
+ 4 files changed, 240 insertions(+), 67 deletions(-)
+
+commit 4c5d70b063d21ae0d9221ca0fe65d81d3705e88f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:27:46 2026 +0100
+
+    blood_slice: W70-W71 update RESULTS.md with W68 13-mode showdown + add +-1e12 coord clamp parity in m3_boolean.{odin,blood} (0-ULP exact)
+
+ experimental/blood_slice/RESULTS.md               | 57 ++++++++++++++++-------
+ experimental/blood_slice/odin_cmp/m3_boolean.odin |  9 ++++
+ experimental/blood_slice/src/m3_boolean.blood     |  9 ++++
+ 3 files changed, 59 insertions(+), 16 deletions(-)
+
+commit 4b5a18974f682ee8e40ed7c70422d1d1db3115f0
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:24:14 2026 +0100
+
+    blood_slice: W68 shift-down 4-ary VW heap sifts + @inline in m2_simplify.blood + fixed --simp-algo 0/1 PGO training (SIMP-RDP -5.10B I, SIMP-VW -7.43B I / simp 66.2ms #1 / 14.54B C #1, 0-ULP exact)
+
+ experimental/blood_slice/src/m2_simplify.blood | 78 +++++++++++++-------------
+ 1 file changed, 40 insertions(+), 38 deletions(-)
+
+commit 054732f8c2e04959dd580af52498c7342588a10b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:21:22 2026 +0100
+
+    blood_slice: W67b finish m2_simplify_vw.odin #force_inline + hoisted slices + shift-down 4-ary heap sifts (LLVM -667M I / -625M C, ASG -498M I / simp 80.1ms #1 / 15.54B C #1, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 192 +++++++++++----------
+ 1 file changed, 104 insertions(+), 88 deletions(-)
+
+commit 879b53f3a6f4e86914a1c693527e1cb22092538a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:20:05 2026 +0100
+
+    blood_slice: W67 mirror rb_edge_test closing-edge peel & quicksort in m2_regions_build.blood + matched --opt 3 --lto full PGO (BLOOD Su -1.50B I to 23.63B I & 6.88B C, regions 8.17ms #1, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 166 +++++++++++----------
+ .../blood_slice/src/m2_regions_build.blood         | 156 +++++++++++++------
+ 2 files changed, 198 insertions(+), 124 deletions(-)
+
+commit 3ee59b2f73e646d94aba661c0dbf51704887d6c7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:18:28 2026 +0100
+
+    blood_slice: W66 peel rb_point_in_path closing edge + rb_sort median-of-3 quicksort + Blood @inline hot leaves (ASG Su -694M I / -180M C to 21.64B I & 6.84B C #1!, LLVM -473M I, Blood -62M I / 7.07B C, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 213 +++++++++++++--------
+ experimental/blood_slice/src/m3_boolean.blood      |   1 +
+ experimental/blood_slice/src/m3_vatti.blood        |   1 +
+ experimental/blood_slice/src/toolpath.blood        |   3 +
+ experimental/blood_slice/src/walls_infill.blood    |   1 +
+ 5 files changed, 135 insertions(+), 84 deletions(-)
+
+commit 24c3b9e452d176a6e34536b8c5e2cf13f7d43148
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:15:43 2026 +0100
+
+    blood_slice: W65 register-promoted !has_cold cruise-limited tp_flush + in-place Tp_Pending + dl_data hoist + rolling wi_offset_ring + infill pre-reserve (LLVM -1.48B/-481M I, ASG -1.27B/-470M I #1 cycles & insns on benchy, Blood -105M/-93M I, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 257 ++++++++++++++++-----
+ .../blood_slice/odin_cmp/walls_infill.odin         |  56 +++--
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  30 ++-
+ experimental/blood_slice/src/toolpath.blood        | 150 +++++++++---
+ experimental/blood_slice/src/walls_infill.blood    |  27 ++-
+ 5 files changed, 410 insertions(+), 110 deletions(-)
+
+commit 7d149940b35e83c5c47744e6ddbed67e9ab5589f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:09:33 2026 +0100
+
+    blood_slice: W64 gate Tp_Pending_Cold + hoist tp_flush slices + move dwell clamp inside branch + hoist a_fast/clip short-circuit in M3 (ASG Su -347M I / benchy -99M I, LLVM -193M / -78M I, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin | 45 ++++++++---
+ experimental/blood_slice/odin_cmp/m3_vatti.odin   | 97 ++++++++++++++---------
+ experimental/blood_slice/odin_cmp/toolpath.odin   | 50 ++++++------
+ experimental/blood_slice/src/m3_boolean.blood     | 25 +++---
+ experimental/blood_slice/src/m3_vatti.blood       | 12 ++-
+ experimental/blood_slice/src/toolpath.blood       | 20 +++--
+ 6 files changed, 154 insertions(+), 95 deletions(-)
+
+commit 252119a2b814be1ee40fc8193747c1fb0d8d7a26
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:07:18 2026 +0100
+
+    blood_slice: W63 iterative median-of-3 quicksort + BLOCK=16 (max_y,max_x) & max_x<mx2/2 culling in b_winding_both (LLVM -613M/-161M I, ASG -569M/-146M I, Blood-safe -762M/-195M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 344 +++++++++++-------
+ .../blood_slice/odin_cmp/m3_vatti_types.odin       | 404 ++++++++++++++-------
+ experimental/blood_slice/src/m3_boolean.blood      | 277 ++++++++++++--
+ experimental/blood_slice/src/m3_vatti.blood        | 223 +++++++++---
+ 4 files changed, 911 insertions(+), 337 deletions(-)
+
+commit 7a85d2bdd9548a7f22e07c733f0a4c40705669da
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 02:02:39 2026 +0100
+
+    blood_slice: W62 fuse Vatti triple AEL walk + single-pass b_edge_cmp + precomputed min_y sort + hoist M3 slices (LLVM M3-BENCH -368M I / M3-REAL -112M I, ASG -203M / -85M I, Blood-safe -200M / -22M I, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin  | 115 ++++----
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 169 +++++++----
+ experimental/blood_slice/odin_cmp/m3_vatti.odin    | 328 ++++++++++++---------
+ experimental/blood_slice/src/m3_boolean.blood      |  83 ++++--
+ experimental/blood_slice/src/m3_vatti.blood        |  99 ++++---
+ 5 files changed, 477 insertions(+), 317 deletions(-)
+
+commit 3f2af607f08c5859cb3ba310cb271233b9822a9c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:58:15 2026 +0100
+
+    blood_slice: W61 widen b_path_area_2 i64 fast path + exact i64 v_mid_less_exact + inline M3 comparators/sifts (LLVM/ASG M3-REAL -12M/-3M I, Blood -35M I bench / -8M I real, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 13 ++++---
+ .../blood_slice/odin_cmp/m3_vatti_types.odin       | 41 +++++++++++++++++-----
+ experimental/blood_slice/src/m3_vatti.blood        | 10 ++++++
+ 3 files changed, 52 insertions(+), 12 deletions(-)
+
+commit 28a79085d0a82649aae4ef85cbb3732cbf870b56
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:52:32 2026 +0100
+
+    blood_slice: W59 inline dt_log append in tp_commit + hoist infill bounds/slices in walls_infill_par (LLVM 23.85B I / -122M / benchy 109M RSS, ASG Su 122.3ms / infill 5.8ms, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 12 ++++++++--
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 26 ++++++++++++++--------
+ 2 files changed, 27 insertions(+), 11 deletions(-)
+
+commit ad3dd7c7055c2275305f905359f5b5120c71568a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:51:26 2026 +0100
+
+    blood_slice: W58 no_hash per-region wall_rx/inf clear in walls_infill_par + inline gc_par_append_bytes (Odin -67M RSS, ASG Su 23.73B I / benchy 992M C & 109M RSS, LLVM 12.06ms = 82.9 FPS, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/gcode_par.odin   | 25 +++++++++++++++++-----
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  2 +-
+ .../blood_slice/odin_cmp/walls_infill_par.odin     |  9 ++++++++
+ 3 files changed, 30 insertions(+), 6 deletions(-)
+
+commit 0802cb340962bf58d5fd7c8961f2ed9057181e65
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:49:53 2026 +0100
+
+    blood_slice: W56-W57 hoist Blood VW slices (-1.24B I) + persistent E32P stamps & ctx pad + fused G-code hash/feed + round(f) & gc_buf_str fixes (ASG 23.86B I / benchy 3.23B I, LLVM E32-8T 5.49B I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        |  31 ++-
+ .../blood_slice/odin_cmp/gcode_klipper.odin        |   3 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |  73 ++++---
+ experimental/blood_slice/src/m2_simplify.blood     | 221 +++++++++++----------
+ 4 files changed, 185 insertions(+), 143 deletions(-)
+
+commit d06469241f7b6fdf40a8e8e7adf0e5e463f5b07b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:46:45 2026 +0100
+
+    blood_slice: update RESULTS.md with W55 13-mode showdown (benchy 15.3ms = 65.4 FPS, Su 109.8ms, ASG 23.90B I / SIMP-RDP #1 all axes, 0-ULP exact)
+
+ experimental/blood_slice/RESULTS.md | 55 +++++++++++++++++++++++++++----------
+ 1 file changed, 40 insertions(+), 15 deletions(-)
+
+commit 7ec3f56698c8101f5a95fe0a1ff18231186dd481
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:44:54 2026 +0100
+
+    blood_slice: W55 fix s_rdp_simplify_ring n<2 OOB + hoist slice views + reserve grow loops in Blood m2_simplify & m2_regions_build (SIMP-RDP -432M I / -217M C / simp 60.7ms, benchy 113M RSS, 0-ULP exact)
+
+ .../blood_slice/src/m2_regions_build.blood         |  45 ++++++--
+ experimental/blood_slice/src/m2_simplify.blood     | 116 +++++++++++++--------
+ 2 files changed, 107 insertions(+), 54 deletions(-)
+
+commit d1d6531c04b6e5f036d4ae4faab3418a90857d96
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:43:08 2026 +0100
+
+    blood_slice: W54 pointer contours & pad Rb_Par_Ctx in m2_regions_build + fix s_rdp_simplify_ring n<2 OOB & hoist slices (SIMP-RDP LLVM -175M I / -151M C, ASG 16.96B I / 6.31B C, 0-ULP exact; reverted Blood WiTpResult.tp +111M I)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     |  35 ++++---
+ .../blood_slice/odin_cmp/m2_simplify_types.odin    | 106 ++++++++++++---------
+ 2 files changed, 84 insertions(+), 57 deletions(-)
+
+commit 27ef38aec11403db1c79688572106b791c5630e4
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:40:36 2026 +0100
+
+    blood_slice: W53 WiTpPool + high-water mp_len reuse in Blood tp_stream_par (Blood PGO -756M I / -234M C / Su 118.5ms / benchy 16.69ms = 59.9 FPS / 114M RSS, 0-ULP exact)
+
+ experimental/blood_slice/src/pipeline_e2e.blood  |  3 +-
+ experimental/blood_slice/src/tp_stream_par.blood | 83 +++++++++++++++++-------
+ 2 files changed, 62 insertions(+), 24 deletions(-)
+
+commit b59d6bfd13f099e02e1b078d2a765509e31bc4af
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:39:18 2026 +0100
+
+    blood_slice: W52 non_zero_resize + inline p.queue append + exact tp_calc_junction min/mul fold + inline fm1_ensure_* (LLVM 23.90B I / -1.01B, ASG 23.91B I / benchy 3.24B I, Blood PGO 26.32B I / 17.6ms, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        |  6 ++---
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 20 ++++++++++++----
+ .../blood_slice/odin_cmp/walls_infill.odin         |  6 ++---
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 16 ++++++-------
+ experimental/blood_slice/src/fused_m1.blood        | 28 ++++++++++++----------
+ experimental/blood_slice/src/toolpath.blood        |  8 +++++--
+ 6 files changed, 52 insertions(+), 32 deletions(-)
+
+commit a3c2053f10613ec954a12f4dc0c6fe0b4a59b9ba
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:37:08 2026 +0100
+
+    blood_slice: W51 pre-sized direct slice writes in Blood walls_infill + tp_stream_par (Blood PGO -282M I / -72M C / 588M RSS / benchy 17.43ms, 0-ULP exact)
+
+ experimental/blood_slice/src/tp_stream_par.blood | 87 ++++++++++++++++++++----
+ experimental/blood_slice/src/walls_infill.blood  | 59 ++++++++--------
+ 2 files changed, 104 insertions(+), 42 deletions(-)
+
+commit a064722afe82e51d42c5c70c316ce6cff4701707
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:33:36 2026 +0100
+
+    blood_slice: W50 pre-sized direct writes in walls_infill/walls_infill_par + bulk wall copy & mp reserve in Blood (LLVM -4.07B I / -14%, ASG -1.45B I to 24.28B, Blood -370M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/walls_infill.odin         | 77 +++++++++++--------
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 88 ++++++++++++++++++----
+ experimental/blood_slice/src/tp_stream_par.blood   |  9 ++-
+ 3 files changed, 124 insertions(+), 50 deletions(-)
+
+commit 364eae24a9847fe5c228d257997c3a37e1053e5c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:31:29 2026 +0100
+
+    blood_slice: W49b shrink TpPrev/Tp_Prev 104B->48B + pre-reserve Blood lookahead queues (all 3 compilers faster; ASG 25.47B I / benchy 3.52B I, Blood safe 17.88ms, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin  | 53 ++++++++++--------------
+ experimental/blood_slice/src/toolpath.blood      | 37 ++++-------------
+ experimental/blood_slice/src/tp_stream_par.blood |  2 +-
+ 3 files changed, 32 insertions(+), 60 deletions(-)
+
+commit f6e77c4c4784c3815f31e4c89e5649b1454044ea
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:28:28 2026 +0100
+
+    blood_slice: W49 shrink TpPending/Tp_Pending 176B->64B (1 cache line) with conditional cold queue + dwell_seq (ASG -565M I, frame -46%, Blood -207M C, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin | 258 ++++++++++++++++--------
+ experimental/blood_slice/src/toolpath.blood     | 208 ++++++++++++++-----
+ 2 files changed, 326 insertions(+), 140 deletions(-)
+
+commit d4fede7c74c303aaf29fdc9988dd1c4304fb2f25
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:24:01 2026 +0100
+
+    blood_slice: W48 branchless OR-mask i64 fast path in orient_2d/rb_orient_2d + pre-reserved slices in e32p_topo_pure_layer (LLVM -802M I, ASG -105M I, Blood PGO -383M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 61 ++++++++++++++--------
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 12 ++++-
+ experimental/blood_slice/src/common_i128.blood     | 20 ++++---
+ 3 files changed, 63 insertions(+), 30 deletions(-)
+
+commit a08afdef2c13723d87299b83bda2fc3693c93f77
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:20:08 2026 +0100
+
+    blood_slice: W47 squared miter cap in wi_offset_ring + tight own-move loop in tp_stream_par + skip dead vdeg flatten (Blood -928M I, 0-ULP exact)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 44 +++++++++++++++-----
+ .../blood_slice/odin_cmp/walls_infill.odin         |  9 +++--
+ experimental/blood_slice/src/pipeline_e2e.blood    | 47 ++++++++++++++++------
+ experimental/blood_slice/src/tp_stream_par.blood   | 14 +++++--
+ experimental/blood_slice/src/walls_infill.blood    |  9 +++--
+ 5 files changed, 89 insertions(+), 34 deletions(-)
+
+commit 4c2ea64ae03fd13c9776917bfb3e057b3243239b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:18:27 2026 +0100
+
+    blood_slice: update RESULTS.md with W46 13-mode showdown (Su 147.8ms, benchy 18.5ms, 0-ULP exact)
+
+ experimental/blood_slice/RESULTS.md | 36 +++++++++++++++++++++++-------------
+ 1 file changed, 23 insertions(+), 13 deletions(-)
+
+commit 467d056c987dd76d2e2c740b80febbf75cbb636a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:15:16 2026 +0100
+
+    blood_slice: W46 zero-copy WiTpChunk->TpPar stream in Blood (6/6 0-ULP bit-exact, drops flat 181MB MotionPlan copy)
+
+ experimental/blood_slice/src/pipeline_e2e.blood  |  73 +--
+ experimental/blood_slice/src/tp_stream_par.blood | 624 +++++++++++++++++++++++
+ 2 files changed, 664 insertions(+), 33 deletions(-)
+
+commit 6153a2b7301e0d7e7791e22b035269fc767773a9
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:13:34 2026 +0100
+
+    blood_slice: W45b Blood --tp-par parallel lookahead + --no-hash (6/6 0-ULP bit-exact)
+
+ experimental/blood_slice/main.blood                |  15 +-
+ experimental/blood_slice/src/pipeline_e2e.blood    |  18 ++-
+ experimental/blood_slice/src/toolpath.blood        |  26 +++-
+ experimental/blood_slice/src/toolpath_par.blood    | 165 +++++++++++++++++++++
+ .../blood_slice/src/walls_infill_par.blood         |  13 +-
+ 5 files changed, 227 insertions(+), 10 deletions(-)
+
+commit b53ebccd75737ecdf81d4d9c19d1fccacaf29df5
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:12:31 2026 +0100
+
+    blood_slice: W45a Odin --tp-par parallel lookahead (6/6 0-ULP exact, Su 195.6ms, benchy 25.2ms, ASG -8.4%/-9.4% I)
+
+ experimental/blood_slice/odin_cmp/main.odin        |   4 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   5 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 210 ++++++++++++++++++++-
+ experimental/blood_slice/odin_cmp/toolpath.odin    |   7 +-
+ 4 files changed, 221 insertions(+), 5 deletions(-)
+
+commit 088f4eed672e5b583800940bb622724d8f5fa923
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:11:14 2026 +0100
+
+    blood_slice: W44 shrink TpJunction 32B->16B + odin_cmp --no-hash (motion 388->0.16ms, gcode 515->38ms)
+
+ experimental/blood_slice/odin_cmp/main.odin        |  4 +++-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |  5 +++--
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 23 ++++++++++++++--------
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 14 ++++++-------
+ experimental/blood_slice/src/toolpath.blood        | 14 ++++++-------
+ 5 files changed, 35 insertions(+), 25 deletions(-)
+
+commit 4a515314d53e15929753ab0f44769b94459ea9c2
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:08:09 2026 +0100
+
+    blood_slice: W43 guard b_winding_both prefix cache for len<=1 ranges (caught by vibe M3 audit)
+
+ experimental/blood_slice/odin_cmp/m3_boolean_sort.odin | 2 +-
+ experimental/blood_slice/src/m3_boolean.blood          | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+commit db783cfaae42d39ab6cf34f88a4ec9af74601604
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:07:58 2026 +0100
+
+    blood_slice: update RESULTS.md with W38-W42 10-mode showdown (BLOOD-w42-pgo 495.6ms gcode / 321.5ms direct, ASG wins 7/10 insns vs LLVM)
+
+ experimental/blood_slice/RESULTS.md | 37 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 30 insertions(+), 7 deletions(-)
+
+commit 7c70f20ecfe34d323af45a90295977521d6c0f93
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 01:01:56 2026 +0100
+
+    blood_slice: W42 cache half_inv_max_accel in TpPath, GC_DIGITS2 rodata, reuse chunk slabs across iters (ASG -2.55B/-3.02B I, Blood -9% cyc)
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        |  1 +
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 51 +++++++++++++++++-----
+ experimental/blood_slice/odin_cmp/toolpath.odin    |  7 ++-
+ experimental/blood_slice/src/toolpath.blood        | 11 ++++-
+ 4 files changed, 58 insertions(+), 12 deletions(-)
+
+commit 847f7a4afef55cdac9ac35988ce8e339dd2a7f1d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:59:20 2026 +0100
+
+    blood_slice: W41 prefix_max_y + upper_bound backward scan in b_winding_both + abs/fdiv cleanup in tp_submit_move (M3 2.19ms ASG, Blood DIRECT 17.11B/5.41B C)
+
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 70 +++++++++++++++++++++
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 27 ++++----
+ experimental/blood_slice/src/m3_boolean.blood      | 71 ++++++++++++++++++++++
+ experimental/blood_slice/src/toolpath.blood        |  9 ++-
+ 4 files changed, 156 insertions(+), 21 deletions(-)
+
+commit bebcf40772495fda2abbbe2ac3b867e8983308f0
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:57:03 2026 +0100
+
+    blood_slice: W40 b_winding_both fused single-pass + skip horizontal + Y-sorted break + w_all_fast (M3 3.4-5.2x faster, 0-ULP exact)
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin  |  26 ++-
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 136 ++++++++++++
+ experimental/blood_slice/src/m3_boolean.blood      | 236 ++++++++++++++++-----
+ 3 files changed, 340 insertions(+), 58 deletions(-)
+
+commit 1b32d5111a7b98219b0a89d8f6764f82a3c4605d
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:54:41 2026 +0100
+
+    blood_slice: W39 exact i64 fast paths in m3_boolean, m3_vatti, m3_polygon_core (ASG-nb-lto M3-200 -2.12B insns, 16.33ms < LLVM 18.20ms)
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin  |  61 ++++++++++-
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      |  41 ++++++-
+ .../blood_slice/odin_cmp/m3_polygon_core.odin      |  21 ++++
+ experimental/blood_slice/src/m3_boolean.blood      | 120 ++++++++++++++++++++-
+ experimental/blood_slice/src/m3_vatti.blood        |  41 ++++++-
+ 5 files changed, 278 insertions(+), 6 deletions(-)
+
+commit f44ab67100686809c65b157603f3111e53435abc
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:51:20 2026 +0100
+
+    blood_slice: W38 i64 fast path in wi_ring_signed_area (Blood -2.67B insns!), --m3-real, --simp-algo 1 (VW), 3-way 0-ULP exact
+
+ experimental/blood_slice/main.blood                |  21 ++-
+ experimental/blood_slice/odin_cmp/m3_bench.odin    | 144 ++++++++++++++++++
+ experimental/blood_slice/odin_cmp/main.odin        |  13 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   3 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |   3 +-
+ .../blood_slice/odin_cmp/walls_infill.odin         |  27 ++++
+ experimental/blood_slice/src/m3_bench.blood        | 164 +++++++++++++++++++++
+ experimental/blood_slice/src/pipeline_e2e.blood    |   5 +-
+ experimental/blood_slice/src/walls_infill.blood    |  25 +++-
+ 9 files changed, 397 insertions(+), 8 deletions(-)
+
+commit a68737e8d476f7dc0a6cb364ed1b2a1f2be24f99
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:48:14 2026 +0100
+
+    blood_slice: update RESULTS.md with W25-W36 + Dec 28 asgard-odin LTO/PGO showdown
+
+ experimental/blood_slice/RESULTS.md | 263 ++++++++++++++----------------------
+ 1 file changed, 99 insertions(+), 164 deletions(-)
+
+commit b010761eada2aa732766ae94b4062451c3ec7939
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:38:54 2026 +0100
+
+    blood_slice: W36c restore single-pass FNV+push in gc_emit_klipper (1T) while keeping stack-buffered push_bytes on 8T
+
+ experimental/blood_slice/src/gcode_klipper.blood | 96 +++++++++++-------------
+ 1 file changed, 44 insertions(+), 52 deletions(-)
+
+commit ad8e7642cc5ae544f89e9ba8704d9dc130de971c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:36:44 2026 +0100
+
+    blood_slice: W36f guard resize(&p.junctions, flush_count) in tp_flush (skip _$asgard_dyn_resize+memset; ASG-nb --direct 501.7ms)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+commit 361124d794666672cf152e88c4e84469877e2d55
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:35:59 2026 +0100
+
+    blood_slice: W36d exact /1000.0 + drop 3x redundant round/fdiv in tp_direct_submit + pre-reserve tp.queue (Su --direct 8T 489.9ms, ASG-nb 17.93B, Blood 5.91B cyc)
+
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin      | 12 ++++++------
+ experimental/blood_slice/odin_cmp/toolpath.odin        |  4 ++--
+ .../blood_slice/odin_cmp/walls_infill_par.odin         | 18 +++++++++---------
+ experimental/blood_slice/src/toolpath.blood            |  8 ++++----
+ experimental/blood_slice/src/walls_infill_par.blood    | 14 +++++++-------
+ 5 files changed, 28 insertions(+), 28 deletions(-)
+
+commit b9b034d2d868d4786203ea4e3e7d2cb7ff560706
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:34:17 2026 +0100
+
+    blood_slice: W35e port m3_vatti (1782 LOC) + --m3-bench (Odin + Blood, 3-way 0-ULP exact, Vatti 10.6-15x faster)
+
+ experimental/blood_slice/main.blood                |  12 +
+ experimental/blood_slice/odin_cmp/m3_bench.odin    | 222 ++++++
+ experimental/blood_slice/odin_cmp/m3_vatti.odin    | 767 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/m3_vatti_types.odin       | 383 ++++++++++
+ experimental/blood_slice/odin_cmp/main.odin        |   6 +
+ experimental/blood_slice/src/m3_bench.blood        |  96 +++
+ 6 files changed, 1486 insertions(+)
+
+commit 80e639c7c30cd0b5e2f11661512b64eec7edbd4f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:31:50 2026 +0100
+
+    blood_slice: W35d port m3_boolean (1387 LOC) 1:1 to odin_cmp with native Odin i128
+
+ experimental/blood_slice/odin_cmp/m3_boolean.odin  | 509 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/m3_boolean_sort.odin      | 326 +++++++++++++
+ .../blood_slice/odin_cmp/m3_boolean_types.odin     | 284 ++++++++++++
+ 3 files changed, 1119 insertions(+)
+
+commit 57f3f91801bd5fe465372822fbb9b5e45a3169d9
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:30:21 2026 +0100
+
+    blood_slice: W36-sp parallel layer-chunked m2_simplify_all_par (Odin + Blood, 4.9x faster simp_us, 3-way 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_simplify_par.odin      | 298 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |   5 +-
+ experimental/blood_slice/src/m2_simplify_par.blood | 279 +++++++++++++++++++
+ experimental/blood_slice/src/pipeline_e2e.blood    |  29 +-
+ 4 files changed, 602 insertions(+), 9 deletions(-)
+
+commit db79d8f6c72c9f4a46c53b5a26c64207b5d50972
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:23:47 2026 +0100
+
+    blood_slice: W35c --simplify (RDP 25um + topo rollback) in E2E pipeline (3-way 0-ULP exact, ASG-nb wins benchy + Su)
+
+ experimental/blood_slice/main.blood                |  12 ++-
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 108 +++++++++++++++++++
+ experimental/blood_slice/odin_cmp/main.odin        |  11 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   6 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 114 +++++++++++++++++----
+ experimental/blood_slice/src/pipeline_e2e.blood    |  56 +++++++++-
+ 6 files changed, 276 insertions(+), 31 deletions(-)
+
+commit d1c10720d79c5c9c10b6402c259391c029c10411
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:22:40 2026 +0100
+
+    blood_slice: W35b port m2_vw, m3_polygon_core, and full m2_simplify (1558 LOC) 1:1 to odin_cmp
+
+ experimental/blood_slice/odin_cmp/m2_simplify.odin | 539 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/m2_simplify_types.odin    | 504 +++++++++++++++++++
+ .../blood_slice/odin_cmp/m2_simplify_vw.odin       | 437 +++++++++++++++++
+ experimental/blood_slice/odin_cmp/m2_vw.odin       | 281 +++++++++++
+ .../blood_slice/odin_cmp/m3_polygon_core.odin      | 270 +++++++++++
+ 5 files changed, 2031 insertions(+)
+
+commit b440dfc62a40fb3c6d37023da99c899bcaf3e4b6
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:19:58 2026 +0100
+
+    blood_slice: W36b Blood stack-buffered G-code emitter + GC_DIGITS2 + push_bytes (Su 1T -27.9%, 8T 882.4ms, 0-ULP exact) + m2_rdp.odin
+
+ experimental/blood_slice/odin_cmp/m2_rdp.odin    | 127 ++++++++++++++
+ experimental/blood_slice/src/gcode_klipper.blood | 214 +++++++++++++++++------
+ experimental/blood_slice/src/gcode_par.blood     |  98 ++++++-----
+ 3 files changed, 339 insertions(+), 100 deletions(-)
+
+commit d995ddd47d4676e2d425fe81357cdf2cf754c579
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:18:19 2026 +0100
+
+    blood_slice: W35a --direct structured toolpath path (Odin + Blood, 3-way 0-ULP exact, -40-44% insns)
+
+ experimental/blood_slice/main.blood                |  10 +-
+ experimental/blood_slice/odin_cmp/main.odin        |   6 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   5 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 109 ++++++++++++++++-----
+ experimental/blood_slice/src/pipeline_e2e.blood    |  36 +++++--
+ experimental/blood_slice/src/toolpath.blood        |  33 +++++++
+ 6 files changed, 163 insertions(+), 36 deletions(-)
+
+commit 83fb4b21aa8f8aac1aae226d79d100843f7b81d4
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:14:49 2026 +0100
+
+    blood_slice: W34 parallel layer-chunked m2_regions_build_par (Odin + Blood, 3.3-4.55x faster, 6-model 0-ULP exact)
+
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 375 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   2 +-
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  |   2 +-
+ .../blood_slice/src/m2_regions_build.blood         | 303 +++++++++++++++++
+ experimental/blood_slice/src/pipeline_e2e.blood    |   2 +-
+ 5 files changed, 681 insertions(+), 3 deletions(-)
+
+commit 452df2bad992410ff32c05066031772fd1b8c73a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:11:01 2026 +0100
+
+    blood_slice: W32/W33 zero-copy chunked streaming pipeline (Wi->Gc->Tp), parallel motion & copy (100% 0-ULP bit-exact, ASG-nb 30.6B vs LLVM-nb-lto 32.7B)
+
+ experimental/blood_slice/odin_cmp/gcode_par.odin   |  16 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   3 +
+ .../blood_slice/odin_cmp/pipeline_e2e_stream.odin  | 526 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 279 +++++++++--
+ experimental/blood_slice/src/gcode_par.blood       |  55 ++-
+ experimental/blood_slice/src/pipeline_e2e.blood    |  20 +-
+ 6 files changed, 819 insertions(+), 80 deletions(-)
+
+commit d6758abaa3745b401334cd9221e749264eab02b7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:04:25 2026 +0100
+
+    blood_slice: W31 parallel layer-chunked walls/infill + chunked Klipper G-code (ASG-safe 870ms Su, 141ms benchy, 100% 0-ULP bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_par.odin   |   1 -
+ experimental/blood_slice/odin_cmp/gcode_par.odin   | 249 ++++++++++++++
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         |   4 +-
+ .../blood_slice/odin_cmp/walls_infill_par.odin     | 379 +++++++++++++++++++++
+ experimental/blood_slice/src/gcode_par.blood       | 210 ++++++++++++
+ experimental/blood_slice/src/pipeline_e2e.blood    |   4 +-
+ .../blood_slice/src/walls_infill_par.blood         | 357 +++++++++++++++++++
+ 7 files changed, 1199 insertions(+), 5 deletions(-)
+
+commit 1f3f3386220eb5267e6b6e441270ef3969a7f00a
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Mon Dec 28 00:00:58 2026 +0100
+
+    blood_slice: W30b exact IEEE single-rounding /1000.0 + Odin single-pass G0/G1 scanner (5-way bit-exact, ASG-nb 29.9B vs LLVM-nb-lto 31.0B)
+
+ experimental/blood_slice/odin_cmp/toolpath.odin | 111 ++++++++++++++++++++++++
+ 1 file changed, 111 insertions(+)
+
+commit d8ac3f4e0dcd7f980a9f57595f1383b32d1d5d6f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:58:43 2026 +0100
+
+    blood_slice: W29/W30a optimize toolpath (single-pass G0/G1), gcode (fused FNV + 2-digit table), walls (cached edge normals) — 39% fewer insns on Blood Su
+
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 202 ++++++++++++--------
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 173 ++++++++++++++++-
+ .../blood_slice/odin_cmp/walls_infill.odin         |  46 +++--
+ experimental/blood_slice/src/gcode_klipper.blood   | 204 ++++++++++++---------
+ experimental/blood_slice/src/toolpath.blood        |  95 ++++++++++
+ experimental/blood_slice/src/walls_infill.blood    |  50 +++--
+ 6 files changed, 564 insertions(+), 206 deletions(-)
+
+commit 82cd84f51f36c053561c369b2c5e5fdbba91a53b
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:54:48 2026 +0100
+
+    blood_slice: add end-to-end STL->M2->walls/skins/infill->Klipper G-code->Toolpath pipeline (5-way bit-exact on benchy and Su)
+
+ experimental/blood_slice/main.blood                |  12 +
+ .../blood_slice/odin_cmp/gcode_klipper.odin        | 195 ++++
+ .../blood_slice/odin_cmp/m2_regions_build.odin     | 375 ++++++++
+ experimental/blood_slice/odin_cmp/main.odin        |  10 +-
+ .../blood_slice/odin_cmp/pipeline_e2e.odin         | 197 +++++
+ experimental/blood_slice/odin_cmp/toolpath.odin    | 983 +++++++++++++++++++++
+ .../blood_slice/odin_cmp/walls_infill.odin         | 634 +++++++++++++
+ experimental/blood_slice/src/gcode_klipper.blood   | 195 ++++
+ experimental/blood_slice/src/pipeline_e2e.blood    | 230 +++++
+ experimental/blood_slice/src/toolpath.blood        | 920 +++++++++++++++++++
+ experimental/blood_slice/src/walls_infill.blood    | 555 ++++++++++++
+ 11 files changed, 4305 insertions(+), 1 deletion(-)
+
+commit 18238bcdf1cf9036af46b66a31723b44f399c92f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:47:09 2026 +0100
+
+    blood_slice: mirror have_box removal into odin_cmp cluster loops (312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 30 ++++++---------
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 43 +++++++++++++++-------
+ experimental/blood_slice/odin_cmp/fused_topo.odin  | 36 ++++++------------
+ 3 files changed, 52 insertions(+), 57 deletions(-)
+
+commit 3099765f8bee2696d1f7b28338c847023a690c27
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:44:57 2026 +0100
+
+    blood_slice: remove per-vertex have_box branch from Blood cluster loops (-107M insns e32-1T / -81M fused-8T, 312/312 bit-exact)
+
+ experimental/blood_slice/src/fused_e2e32.blood   | 15 +++++-------
+ experimental/blood_slice/src/fused_e32_par.blood | 24 +++++++++++++------
+ experimental/blood_slice/src/fused_topo.blood    | 30 +++++++-----------------
+ 3 files changed, 32 insertions(+), 37 deletions(-)
+
+commit 82ae4267105f265d4b63e85ba2e9c0b604a2b9ee
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:43:47 2026 +0100
+
+    blood_slice: mirror 4-way unrolled fm1_emit_layer_ab and fp_emit_layer_pack into odin_cmp (312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_m1.odin  | 133 +++++++++++++-
+ experimental/blood_slice/odin_cmp/fused_par.odin | 213 +++++++++++++++++++++++
+ 2 files changed, 345 insertions(+), 1 deletion(-)
+
+commit f7f4182c822792fa5c6f9117cd7d16442e50bb65
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:39:46 2026 +0100
+
+    blood_slice: vis-free pure_deg2 walk + branchless XOR edge step + skip vis_gen on pure layers (Blood + Odin, 312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 41 +++++++-------
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 39 +++++++------
+ experimental/blood_slice/odin_cmp/fused_par.odin   | 39 ++++++-------
+ experimental/blood_slice/odin_cmp/fused_topo.odin  | 29 +++++-----
+ experimental/blood_slice/src/fused_e2e32.blood     | 64 +++++++++++-----------
+ experimental/blood_slice/src/fused_e32_par.blood   |  2 +-
+ experimental/blood_slice/src/fused_par.blood       | 46 ++++++++--------
+ experimental/blood_slice/src/fused_topo.blood      | 63 +++++++++++----------
+ 8 files changed, 166 insertions(+), 157 deletions(-)
+
+commit 73f85674d326056c94a412ac7c67cb72cb7e82cb
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:34:18 2026 +0100
+
+    blood_slice: mirror HtSlot32.xy + e32_xy_hash_u64 into odin_cmp (312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 28 ++++++++++++----------
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 26 ++++++++++----------
+ 2 files changed, 29 insertions(+), 25 deletions(-)
+
+commit 3a7cf147299786cc7e85dbc513ea4d922cfddadf
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:31:02 2026 +0100
+
+    blood_slice: use 64-bit SplitMix hash on packed xy in e32_cluster_layer (-53M insns 1T / -35M 8T)
+
+ experimental/blood_slice/src/fused_e2e32.blood   | 12 +++++-------
+ experimental/blood_slice/src/fused_e32_par.blood |  4 ++--
+ 2 files changed, 7 insertions(+), 9 deletions(-)
+
+commit 7a3abff7d4ab0a410626b64cf2de9adbfc0d9fda
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:29:22 2026 +0100
+
+    blood_slice: pack HtSlot32 (x,y) into xy: u64 (-24M insns / -47M cyc e32-1T)
+
+ experimental/blood_slice/src/fused_e2e32.blood   | 17 +++++++++--------
+ experimental/blood_slice/src/fused_e32_par.blood | 10 ++++++----
+ 2 files changed, 15 insertions(+), 12 deletions(-)
+
+commit 8f5edf9fa7d2abc51b8a2d61d91fb87c0c8afcb9
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:26:48 2026 +0100
+
+    blood_slice: rewrite RESULTS.md with complete 3-tier, 8-variant, 5-model W24c comparison
+
+ experimental/blood_slice/RESULTS.md | 255 +++++++++++++++++++++++++-----------
+ 1 file changed, 178 insertions(+), 77 deletions(-)
+
+commit 490c5a1d85fbc8da3f295ffc75a2a8033f7db8d9
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:21:54 2026 +0100
+
+    blood_slice: add pure fast-path fm1_emit_layer_ab (83.3% proved, -80M to -123M insns --fused 1T/8T)
+
+ experimental/blood_slice/src/fused_m1.blood  | 80 ++++++++++++++++++++++++++--
+ experimental/blood_slice/src/fused_par.blood |  8 ++-
+ 2 files changed, 81 insertions(+), 7 deletions(-)
+
+commit 63f44d676dc1185b00c422fd9b11b986f60b020e
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:19:12 2026 +0100
+
+    blood_slice: mirror Tier 2 seg_ab: [dynamic]u64 into odin_cmp (312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_par.odin  | 42 ++++++------
+ experimental/blood_slice/odin_cmp/fused_topo.odin | 78 +++++++++++------------
+ 2 files changed, 56 insertions(+), 64 deletions(-)
+
+commit b94d59280cbf1511ac40eda1cd37c07866cdcd29
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:15:57 2026 +0100
+
+    blood_slice: pack seg_ab: [u64] + dv..dv+3 guards in fused_topo/fused_par (-90M insns --fused 8T, -550M cum)
+
+ experimental/blood_slice/src/fused_par.blood  | 57 ++++++++--------
+ experimental/blood_slice/src/fused_topo.blood | 97 +++++++++++++--------------
+ 2 files changed, 77 insertions(+), 77 deletions(-)
+
+commit 49a304c7e3b7babedefef1e1fdb1dfe9c6f768b5
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:14:42 2026 +0100
+
+    blood_slice: batch d0..d3/g0..g3 guards in fm1_emit_layer_a/b (-445M insns --fused 1T/8T)
+
+ experimental/blood_slice/src/fused_m1.blood | 54 ++++++++++++++++++-----------
+ 1 file changed, 34 insertions(+), 20 deletions(-)
+
+commit 6df7a3bfd76cc28ca1c2839b5e07cda75677e7ee
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:11:22 2026 +0100
+
+    blood_slice: mirror seg_ab: [dynamic]u64 into odin_cmp (312/312 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 106 +++++++++++----------
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 100 +++++++++----------
+ 2 files changed, 109 insertions(+), 97 deletions(-)
+
+commit 1fe80236cac3c662ca501e33db0ed8f8437c7160
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:07:27 2026 +0100
+
+    blood_slice: pack (seg_va, seg_vb) into seg_ab: [u64] with branchless XOR walk (-31M insns / -71M cyc e32-1T)
+
+ experimental/blood_slice/src/fused_e2e32.blood   | 94 ++++++++++++------------
+ experimental/blood_slice/src/fused_e32_par.blood | 38 +++++-----
+ 2 files changed, 67 insertions(+), 65 deletions(-)
+
+commit 54118a33441cb02677a89c3864e7888fccc0b9be
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:04:50 2026 +0100
+
+    blood_slice: prove fp_p2_range seq_mesh vertex loads (-98M insns --fused 8T, 312/312 exact)
+
+ experimental/blood_slice/src/fused_par.blood | 27 ++++++++++++++++++++++-----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+commit dd041c435494222897773ea473652a75e5635b0f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 23:00:32 2026 +0100
+
+    blood_slice: fix odin_cmp/fused_par.odin chunk-cache leak, radix sort + timing (312/312 exact)
+
+ experimental/blood_slice/odin_cmp/fused_par.odin | 467 +++++++++++++++++++++--
+ 1 file changed, 439 insertions(+), 28 deletions(-)
+
+commit 07c2e3087e8521776e3f540bac8516108e84bd0f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:55:14 2026 +0100
+
+    blood_slice: add odin_cmp/fused_par.odin + bench_cmp/main.odin (312/312 bit-exact parity)
+
+ experimental/blood_slice/bench_cmp/main.odin     |  245 +++
+ experimental/blood_slice/odin_cmp/fused_par.odin | 2543 ++++++++++++++++++++++
+ experimental/blood_slice/odin_cmp/main.odin      |   69 +-
+ 3 files changed, 2834 insertions(+), 23 deletions(-)
+
+commit 00ad09bf9e3ac2accb51fe488d14543fddb3e5a4
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:53:02 2026 +0100
+
+    blood_slice: Wave 19b/c pass2 bounds-proof guards (33%->63% proved, 5.89B PGO / 6.03B safe 1T)
+
+ experimental/blood_slice/src/fused_e2e32.blood   | 23 +++++++++++++++++++----
+ experimental/blood_slice/src/fused_e32_par.blood | 21 ++++++++++++++++-----
+ experimental/blood_slice/src/fused_m1.blood      | 16 +++++++++++-----
+ experimental/blood_slice/src/fused_par.blood     | 21 ++++++++++++++++-----
+ 4 files changed, 62 insertions(+), 19 deletions(-)
+
+commit dd5228e9754eed864606dfab040eeb5ffb08e260
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:47:50 2026 +0100
+
+    blood_slice: make xy_safe and seq_mesh per-chunk in fused_par.blood
+
+ experimental/blood_slice/src/fused_par.blood | 47 +++++++++++++++++-----------
+ 1 file changed, 28 insertions(+), 19 deletions(-)
+
+commit abe1cb5e6df32399bf34402c39334e4c26889077
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:46:28 2026 +0100
+
+    blood_slice: Wave 18 bit-exact parallel Tier 2 --fused --threads N (13/13 1T==8T)
+
+ experimental/blood_slice/main.blood          |   60 +-
+ experimental/blood_slice/src/fused_par.blood | 1115 ++++++++++++++++++++++++++
+ 2 files changed, 1154 insertions(+), 21 deletions(-)
+
+commit 5d82b67ea8b1105483dcf667cbc0036fbe93d735
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:43:41 2026 +0100
+
+    blood_slice: sync odin_cmp/fused_topo.odin with rxy/area64/flat pure_deg2 (13/13 bit-exact)
+
+ experimental/blood_slice/odin_cmp/fused_topo.odin | 134 +++++++++++++++-------
+ 1 file changed, 95 insertions(+), 39 deletions(-)
+
+commit cd7c40fa7cc4f052dc3dd301532cb7060264dd1c
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:42:20 2026 +0100
+
+    blood_slice: Wave 17 zero-copy stitch (Blood+Odin), Tier 2 rxy/area64/flat pure_deg2 (13/13)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 285 ++++++++++-----------
+ experimental/blood_slice/src/fused_e32_par.blood   | 140 +++++++---
+ experimental/blood_slice/src/fused_topo.blood      | 190 ++++++++++----
+ 3 files changed, 386 insertions(+), 229 deletions(-)
+
+commit 79f83b0bd17593a6367f957ae195914da633f283
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:37:54 2026 +0100
+
+    blood_slice: Wave 16C/D persistent pool, cached chunks, flat pure_layer & bulk copies (13/13 8T parity)
+
+ experimental/blood_slice/main.blood                |   4 +
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 864 ++++++++++++++-------
+ experimental/blood_slice/src/fused_e2e32.blood     |  71 +-
+ experimental/blood_slice/src/fused_e32_par.blood   | 361 ++++++---
+ 4 files changed, 861 insertions(+), 439 deletions(-)
+
+commit 82eaa18082705b010cbd9b5df49f3001ee852e87
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:29:57 2026 +0100
+
+    blood_slice: add parallel odin_cmp/fused_e32_par.odin (13/13 1T==8T parity)
+
+ .../blood_slice/odin_cmp/fused_e32_par.odin        | 2494 ++++++++++++++++++++
+ experimental/blood_slice/odin_cmp/main.odin        |   23 +-
+ 2 files changed, 2513 insertions(+), 4 deletions(-)
+
+commit a04b4357f321fba3e235fc8bf8c59b8a195f2076
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:23:39 2026 +0100
+
+    feat(blood_slice): Wave 16 full-parallel e32 8T (Su 47.2ms = 17.8M tris/s, 3.0x LLVM-8T; 1T 6.13B insns, 1.48s user)
+
+ experimental/blood_slice/main.blood              |  49 +-
+ experimental/blood_slice/odin_cmp/fused_m1.odin  |   1 -
+ experimental/blood_slice/src/fused_e32_par.blood | 730 +++++++++++++++++++++++
+ 3 files changed, 763 insertions(+), 17 deletions(-)
+
+commit f73bb0400ff2cb44070799f796fca79f0ef18a05
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:20:50 2026 +0100
+
+    perf(blood_slice): Wave 15A 2-mul e32_xy_hash + skip xy_safe scan in e32 (6.15B insns, 1.47s user < LLVM-nobc)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 10 +++++-----
+ experimental/blood_slice/odin_cmp/fused_m1.odin    | 16 ++++++++++------
+ experimental/blood_slice/src/fused_e2e.blood       |  2 +-
+ experimental/blood_slice/src/fused_e2e32.blood     | 10 +++++-----
+ experimental/blood_slice/src/fused_m1.blood        | 15 +++++++++------
+ 5 files changed, 30 insertions(+), 23 deletions(-)
+
+commit 29e262dc1ee1833e3d6799bdcbe9cb0eae1dc2ad
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:19:10 2026 +0100
+
+    perf(blood_slice): Wave 14C/14D branchless min/max/area + sync odin_cmp to 100% algorithmic parity (BLOOD-safe e32 6.34B insns, 1.53s user)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 701 ++++++++++++++++-----
+ experimental/blood_slice/odin_cmp/fused_m1.odin    |  18 +-
+ experimental/blood_slice/odin_cmp/fused_topo.odin  | 551 ++++++++++++++--
+ experimental/blood_slice/src/fused_e2e32.blood     |  18 +-
+ experimental/blood_slice/src/fused_m1.blood        |  44 +-
+ 5 files changed, 1114 insertions(+), 218 deletions(-)
+
+commit d63f524c56fcaad7660cdb34958cb9827f18ad09
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:14:08 2026 +0100
+
+    perf(blood_slice): Wave 14A CSR ft_topo_general_layer + ft_vid4 (--fused 12.09B insns < LLVM-nobc, 82 allocs, 100% bit-exact)
+
+ experimental/blood_slice/src/fused_topo.blood | 330 ++++++++++++++++++++++++--
+ 1 file changed, 306 insertions(+), 24 deletions(-)
+
+commit 88031e8abc96db053273de6e8f3ca7849a9ee641
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:12:30 2026 +0100
+
+    feat(blood_slice): add standalone odin_cmp harness (LLVM vs asgard-odin vs Blood, 6/6 parity on e32 & fused)
+
+ experimental/blood_slice/odin_cmp/fused_e2e32.odin | 1512 ++++++++++++
+ experimental/blood_slice/odin_cmp/fused_m1.odin    | 2542 ++++++++++++++++++++
+ experimental/blood_slice/odin_cmp/fused_topo.odin  | 1035 ++++++++
+ experimental/blood_slice/odin_cmp/m2_ref.odin      |  254 ++
+ experimental/blood_slice/odin_cmp/main.odin        |  327 +++
+ experimental/blood_slice/odin_cmp/types.odin       |  219 ++
+ 6 files changed, 5889 insertions(+)
+
+commit 0e251fe0d781ca9b0e2458ff7a755907906ccdb0
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:11:27 2026 +0100
+
+    perf(blood_slice): Wave 13B magic-number round + branchless max in fm1_emit_fast_seg (--fused 12.96B insns, 100% bit-exact)
+
+ experimental/blood_slice/src/fused_m1.blood | 36 +++++++++++++++++++----------
+ 1 file changed, 24 insertions(+), 12 deletions(-)
+
+commit db260efec508b4e571c9984e0266aeabbe4e85c9
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:07:15 2026 +0100
+
+    perf(blood_slice): Wave 12C magic-number round + branchless tie guard (6.56B insns = 0.48x LLVM, 2.83B cyc = 0.35x, spiral-vase p2 4.2x)
+
+ experimental/blood_slice/src/fused_e2e32.blood | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+commit 951b6a05d16d2ff4ada163692a3db1ced8ab39c8
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:06:03 2026 +0100
+
+    perf(blood_slice): Wave 12B CSR e32_topo_general_layer (7.23B insns, 189 MiB RSS, 61 allocs, 0.52x LLVM insns)
+
+ experimental/blood_slice/src/fused_e2e32.blood | 276 +++++++++++++++++++++++--
+ 1 file changed, 257 insertions(+), 19 deletions(-)
+
+commit d68bad8bb80a4b9ca421386d9615b2f64c645fb7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:04:23 2026 +0100
+
+    perf(blood_slice): Wave 11B/12A rxy packed walk (7.94B insns, p2 23.4%) + ft_cluster_layer guards/vis_gen
+
+ experimental/blood_slice/src/fused_e2e32.blood | 48 +++++++++++++++++---------
+ experimental/blood_slice/src/fused_topo.blood  | 22 ++++++++++--
+ 2 files changed, 50 insertions(+), 20 deletions(-)
+
+commit 65fa4a40312c069fc2346491486304af238cfc20
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 22:01:07 2026 +0100
+
+    perf(blood_slice): Wave 11A cold e32_exact_emit_tri + vis_gen (7.95B insns, p2 109ms, -42% pass2 spills)
+
+ experimental/blood_slice/src/fused_e2e32.blood | 160 ++++++++++++++++---------
+ 1 file changed, 101 insertions(+), 59 deletions(-)
+
+commit ad511709d90617ebb051cab6f283c707dc5ae2be
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:58:49 2026 +0100
+
+    perf(blood_slice): Wave 10B fuse key-pack + histogram in ft_pack_verts (--fused 13.22B insns, 5.55B cyc)
+
+ experimental/blood_slice/src/fused_topo.blood | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+commit 25e3d4ffaab133b291da0a7d0f813568e43e2121
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:51:59 2026 +0100
+
+    feat(blood_slice): Wave 9C rank-space e32_topo_pure_layer + e32_remap_and_adj (5.56B insns, 2.50B cyc, 196.5 MiB RSS)
+
+ experimental/blood_slice/src/fused_e2e32.blood | 186 +++++++++++--------------
+ 1 file changed, 84 insertions(+), 102 deletions(-)
+
+commit 998e74865be22a5eabc8c4bbea194f7f7ef3f4f5
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:46:34 2026 +0100
+
+    feat(blood_slice): Wave 8B --e32 i32 fast path (0.43x LLVM-1T cyc, 0.14x RSS, 5.52B insns, 13/13 geom_hash parity)
+
+ experimental/blood_slice/main.blood            |   68 ++
+ experimental/blood_slice/src/fused_e2e32.blood | 1012 ++++++++++++++++++++++++
+ 2 files changed, 1080 insertions(+)
+
+commit e6fdac3d1409ed6a2cc4ebaa26c25ea9da38e36f
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:43:20 2026 +0100
+
+    feat(blood_slice): Wave 7B f64x2.div + 1-layer e2e fast path + 256/1024 ft_pack_verts (3.93B cyc, 0.17x RSS)
+
+ experimental/blood_slice/src/fused_e2e.blood  | 190 +++++++++++++++++++++-----
+ experimental/blood_slice/src/fused_topo.blood |  67 ++++++++-
+ 2 files changed, 221 insertions(+), 36 deletions(-)
+
+commit a52ed5008f9bec8e0f858bc6a9449028cde41ff7
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:39:54 2026 +0100
+
+    feat(blood_slice): Wave 6E split e2e_topo_pure_layer + radix occ_sort (8.38B insns, 0.17x RSS, 13/13 bit-exact --fused)
+
+ experimental/blood_slice/src/fused_e2e.blood   | 375 ++++++++++++++-----------
+ experimental/blood_slice/src/m2_topology.blood | 248 +++++++++++++++-
+ 2 files changed, 460 insertions(+), 163 deletions(-)
+
+commit ea2389d9e1387cb6fc047813b6f555e54707a831
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:34:05 2026 +0100
+
+    feat(blood_slice): Wave 5B direct --e2e slicer (0.52x LLVM-1T cyc, 0.17x RSS, 6.15B insns, 13/13 exact counts)
+
+ experimental/blood_slice/main.blood          |  63 ++
+ experimental/blood_slice/src/fused_e2e.blood | 924 +++++++++++++++++++++++++++
+ experimental/blood_slice/src/fused_m1.blood  |  75 ++-
+ 3 files changed, 1046 insertions(+), 16 deletions(-)
+
+commit d6c607a1bd958534a082c26bc123cdeab4593943
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:29:21 2026 +0100
+
+    feat(blood_slice): Wave 4C FNV P5 folding (Su 375.9ms, p3 67.8ms, 5.58B cyc, 13/13 bit-exact)
+
+ experimental/blood_slice/src/fused_m1.blood   | 51 +++++++++++++++++----------
+ experimental/blood_slice/src/fused_topo.blood | 10 ++++++
+ 2 files changed, 42 insertions(+), 19 deletions(-)
+
+commit c1eba18acfa76265cc604aaa9092cb8df3f7c692
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:23:45 2026 +0100
+
+    feat(blood_slice): Wave 3 HotSeg/SegErr, SIMD f64x2, 4-way FNV, packed topo sort (9.32B insns, 4.32B cyc, 13/13 bit-exact)
+
+ experimental/blood_slice/src/fused_m1.blood   | 762 +++++++++++++++++++++-----
+ experimental/blood_slice/src/fused_topo.blood | 245 ++++++++-
+ 2 files changed, 852 insertions(+), 155 deletions(-)
+
+commit c8649c195432ef28cc95e08fd4f228f9d516d050
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 21:16:46 2026 +0100
+
+    feat(blood_slice): Wave 2 fused M1+topo (0.96x-1.01x on 4/5 models, 13/13 bit-exact)
+
+ experimental/blood_slice/main.blood           |   75 ++
+ experimental/blood_slice/src/fused_m1.blood   | 1139 +++++++++++++++++++++++++
+ experimental/blood_slice/src/fused_topo.blood |  541 ++++++++++++
+ 3 files changed, 1755 insertions(+)
+
+commit 96f7e55a3694ded4ee4b118a7ee8329e417d12ba
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 20:55:46 2026 +0100
+
+    feat(blood_slice): add m3_vatti scanbeam AEL port (bit-exact parity) and RESULTS.md
+
+ experimental/blood_slice/RESULTS.md                |  104 ++
+ experimental/blood_slice/src/m3_boolean_test.blood |   51 +
+ experimental/blood_slice/src/m3_vatti.blood        | 1782 ++++++++++++++++++++
+ 3 files changed, 1937 insertions(+)
+
+commit b294d99d9ba28851412d29964080bb8741e28690
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 20:51:38 2026 +0100
+
+    feat(blood_slice): port M2 (topo/adap/curve/regions/rdp/vw/rb/simplify) and M3 (poly_core/boolean) to Blood
+
+ experimental/blood_slice/main.blood                |  361 ++++-
+ experimental/blood_slice/src/m1.blood              |  153 +-
+ experimental/blood_slice/src/m1_adversarial.blood  |   88 ++
+ experimental/blood_slice/src/m2_adaptive.blood     |  253 ++++
+ experimental/blood_slice/src/m2_curve.blood        |  425 ++++++
+ experimental/blood_slice/src/m2_rdp.blood          |  128 ++
+ experimental/blood_slice/src/m2_regions.blood      |  122 ++
+ .../blood_slice/src/m2_regions_build.blood         |  384 +++++
+ experimental/blood_slice/src/m2_simplify.blood     | 1558 ++++++++++++++++++++
+ experimental/blood_slice/src/m2_topology.blood     |  625 ++++++++
+ experimental/blood_slice/src/m2_vw.blood           |  247 ++++
+ experimental/blood_slice/src/m3_boolean.blood      | 1387 +++++++++++++++++
+ experimental/blood_slice/src/m3_boolean_test.blood |   64 +
+ experimental/blood_slice/src/m3_polygon_core.blood |  188 +++
+ 14 files changed, 5940 insertions(+), 43 deletions(-)
+
+commit d23e013c078f358200974229e0f4fd08541c2410
+Author: Martin Mikušát <M.Mikusat@gmail.com>
+Date:   Sun Dec 27 20:41:26 2026 +0100
+
+    feat(blood_slice): port M1 slicer to Blood (13/13 bit-exact parity)
+
+ experimental/blood_slice/.gitattributes        |    1 +
+ experimental/blood_slice/.gitignore            |    9 +
+ experimental/blood_slice/AGENTS.md             |    3 +
+ experimental/blood_slice/main.blood            |  169 +++
+ experimental/blood_slice/package.blood         |    5 +
+ experimental/blood_slice/src/common_i128.blood |  197 ++++
+ experimental/blood_slice/src/m1.blood          | 1306 ++++++++++++++++++++++++
+ experimental/blood_slice/src/stl.blood         |  280 +++++
+ 8 files changed, 1970 insertions(+)

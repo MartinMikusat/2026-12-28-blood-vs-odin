@@ -1,0 +1,959 @@
+namespace blood_slice
+
+// Core Klipper G-code emitter modeled on hw_printer/slicer/src/gcode/klipper.odin.
+// Uses fixed-point decimal formatting (zero libc printf) for 100% bit-exact parity
+// across Blood, upstream Odin+LLVM, and asgard-odin.
+
+pub struct GcodeResult {
+    pub bytes: Vec<u8>,
+    pub cmd_count: u64,
+    pub gcode_hash: u64,
+}
+
+pub fn GcodeResult.new() -> GcodeResult {
+    GcodeResult {
+        bytes: Vec.new<u8>(),
+        cmd_count: 0u64,
+        gcode_hash: FNV_OFFSET,
+    }
+}
+
+@overflow(wrap)
+fn gc_push_str_h(mut out: Vec<u8>, s: [u8], h0: u64) -> u64 {
+    let h = h0
+    let p = FNV_PRIME
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s[i]
+        out.push(b)
+        h = (h ^ b.to_u64()) * p
+    }
+    h
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_push_byte_h(mut out: Vec<u8>, b: u8, h: u64) -> u64 {
+    out.push(b)
+    (h ^ b.to_u64()) * FNV_PRIME
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_push_u64_h(mut out: Vec<u8>, v0: u64, h0: u64) -> u64 {
+    let p = FNV_PRIME
+    if v0 < 10u64 {
+        let b = (48u64 + v0).to_u8()
+        out.push(b)
+        return (h0 ^ b.to_u64()) * p
+    }
+    if v0 < 100u64 {
+        let b0 = (48u64 + (v0 / 10u64)).to_u8()
+        let b1 = (48u64 + (v0 % 10u64)).to_u8()
+        out.push(b0); out.push(b1)
+        let h = (h0 ^ b0.to_u64()) * p
+        return (h ^ b1.to_u64()) * p
+    }
+    let v = v0
+    let tmp = [0u8; 20]
+    let n: u64 = 0u64
+    while v > 0u64 {
+        tmp[n] = (48u8 + (v % 10u64).to_u8())
+        v = v / 10u64
+        n = n + 1u64
+    }
+    let h = h0
+    while n > 0u64 {
+        n = n - 1u64
+        let b = tmp[n]
+        out.push(b)
+        h = (h ^ b.to_u64()) * p
+    }
+    h
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_push_fixed3_h(mut out: Vec<u8>, v: f64, h0: u64) -> u64 {
+    let h = h0
+    let p = FNV_PRIME
+    let scaled_i = std.f64.round(v * 1000.0).to_i64()
+    if scaled_i < 0i64 {
+        out.push(45u8)
+        h = (h ^ 45u64) * p
+        scaled_i = -scaled_i
+    }
+    let scaled = scaled_i.to_u64()
+    let ip = scaled / 1000u64
+    let frac = scaled - ip * 1000u64
+    if ip < 10u64 {
+        let b = (48u64 + ip).to_u8()
+        out.push(b); h = (h ^ b.to_u64()) * p
+    } else if ip < 100u64 {
+        let q = ip / 10u64
+        let b0 = (48u64 + q).to_u8()
+        let b1 = (48u64 + (ip - q * 10u64)).to_u8()
+        out.push(b0); h = (h ^ b0.to_u64()) * p
+        out.push(b1); h = (h ^ b1.to_u64()) * p
+    } else if ip < 1000u64 {
+        let h1 = ip / 100u64
+        let rem = ip - h1 * 100u64
+        let t1 = rem / 10u64
+        let b0 = (48u64 + h1).to_u8()
+        let b1 = (48u64 + t1).to_u8()
+        let b2 = (48u64 + (rem - t1 * 10u64)).to_u8()
+        out.push(b0); h = (h ^ b0.to_u64()) * p
+        out.push(b1); h = (h ^ b1.to_u64()) * p
+        out.push(b2); h = (h ^ b2.to_u64()) * p
+    } else {
+        h = gc_push_u64_h(mut out, ip, h)
+    }
+    out.push(46u8); h = (h ^ 46u64) * p
+    let f0 = frac / 100u64
+    let r = frac - f0 * 100u64
+    let f1 = r / 10u64
+    let d0 = (48u64 + f0).to_u8()
+    let d1 = (48u64 + f1).to_u8()
+    let d2 = (48u64 + (r - f1 * 10u64)).to_u8()
+    out.push(d0); h = (h ^ d0.to_u64()) * p
+    out.push(d1); h = (h ^ d1.to_u64()) * p
+    out.push(d2); h = (h ^ d2.to_u64()) * p
+    h
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_push_fixed5_h(mut out: Vec<u8>, v: f64, h0: u64) -> u64 {
+    let h = h0
+    let p = FNV_PRIME
+    let scaled_i = std.f64.round(v * 100000.0).to_i64()
+    if scaled_i < 0i64 {
+        out.push(45u8)
+        h = (h ^ 45u64) * p
+        scaled_i = -scaled_i
+    }
+    if scaled_i >= 0i64 && scaled_i < 100_000i64 {
+        let frac0 = scaled_i.to_u64()
+        out.push(48u8); h = (h ^ 48u64) * p
+        out.push(46u8); h = (h ^ 46u64) * p
+        let d0 = (48u64 + (frac0 / 10000u64)).to_u8()
+        let r0 = frac0 % 10000u64
+        let d1 = (48u64 + (r0 / 1000u64)).to_u8()
+        let r1 = r0 % 1000u64
+        let d2 = (48u64 + (r1 / 100u64)).to_u8()
+        let r2 = r1 % 100u64
+        let d3 = (48u64 + (r2 / 10u64)).to_u8()
+        let d4 = (48u64 + (r2 % 10u64)).to_u8()
+        out.push(d0); h = (h ^ d0.to_u64()) * p
+        out.push(d1); h = (h ^ d1.to_u64()) * p
+        out.push(d2); h = (h ^ d2.to_u64()) * p
+        out.push(d3); h = (h ^ d3.to_u64()) * p
+        out.push(d4); h = (h ^ d4.to_u64()) * p
+        return h
+    }
+    let scaled = scaled_i.to_u64()
+    h = gc_push_u64_h(mut out, scaled / 100000u64, h)
+    out.push(46u8); h = (h ^ 46u64) * p
+    let frac = scaled % 100000u64
+    let d0 = (48u64 + (frac / 10000u64)).to_u8()
+    let r0 = frac % 10000u64
+    let d1 = (48u64 + (r0 / 1000u64)).to_u8()
+    let r1 = r0 % 1000u64
+    let d2 = (48u64 + (r1 / 100u64)).to_u8()
+    let r2 = r1 % 100u64
+    let d3 = (48u64 + (r2 / 10u64)).to_u8()
+    let d4 = (48u64 + (r2 % 10u64)).to_u8()
+    out.push(d0); h = (h ^ d0.to_u64()) * p
+    out.push(d1); h = (h ^ d1.to_u64()) * p
+    out.push(d2); h = (h ^ d2.to_u64()) * p
+    out.push(d3); h = (h ^ d3.to_u64()) * p
+    out.push(d4); h = (h ^ d4.to_u64()) * p
+    h
+}
+
+// All two-digit pairs "00".."99" (200 bytes) for branch-light decimal formatting.
+pub fn gc_digits2() -> str {
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn gc_buf_str(mut buf: [u8; 1024], pos: u64, s: [u8]) -> u64 {
+    let n = s.len()
+    for i in 0u64..n {
+        buf[pos + i] = s[i]
+    }
+    n
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn gc_buf_u64(mut buf: [u8; 1024], pos: u64, v0: u64, d2: [u8]) -> u64 {
+    if v0 < 10u64 {
+        buf[pos] = (48u64 + v0).to_u8()
+        return 1u64
+    }
+    if v0 < 100u64 {
+        let m = v0 * 2u64
+        buf[pos] = d2[m]
+        buf[pos + 1u64] = d2[m + 1u64]
+        return 2u64
+    }
+    let tmp = [0u8; 20]
+    let n: u64 = 20u64
+    let v = v0
+    while v >= 100u64 {
+        let m = (v % 100u64) * 2u64
+        v = v / 100u64
+        n = n - 2u64
+        tmp[n] = d2[m]
+        tmp[n + 1u64] = d2[m + 1u64]
+    }
+    if v >= 10u64 {
+        let m = v * 2u64
+        n = n - 2u64
+        tmp[n] = d2[m]
+        tmp[n + 1u64] = d2[m + 1u64]
+    } else {
+        n = n - 1u64
+        tmp[n] = (48u64 + v).to_u8()
+    }
+    let cnt = 20u64 - n
+    for i in 0u64..cnt {
+        buf[pos + i] = tmp[n + i]
+    }
+    cnt
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn gc_buf_fixed3(mut buf: [u8; 1024], pos: u64, v: f64, d2: [u8]) -> u64 {
+    let scaled_i = std.f64.round(v * 1000.0).to_i64()
+    // Fast path: 0.000..=999.999 (the 99.9% printer-coordinate case). With
+    // pos <= 1000u64 every store below is `buf[pos .. pos+7]`, so the compiler
+    // proves all indices are < 1024 and drops the per-byte bounds panic.
+    if pos <= 1000u64 && scaled_i >= 0i64 && scaled_i < 1_000_000i64 {
+        let scaled = scaled_i.to_u64()
+        let ip = scaled / 1000u64
+        let frac = scaled - ip * 1000u64
+        let f0 = frac / 100u64
+        let m = (frac - f0 * 100u64) * 2u64
+        let fb0 = (48u64 + f0).to_u8()
+        let fb1 = d2[m]
+        let fb2 = d2[m + 1u64]
+        if ip < 10u64 {
+            buf[pos] = (48u64 + ip).to_u8()
+            buf[pos + 1u64] = 46u8
+            buf[pos + 2u64] = fb0
+            buf[pos + 3u64] = fb1
+            buf[pos + 4u64] = fb2
+            return 5u64
+        }
+        if ip < 100u64 {
+            let m0 = ip * 2u64
+            buf[pos] = d2[m0]
+            buf[pos + 1u64] = d2[m0 + 1u64]
+            buf[pos + 2u64] = 46u8
+            buf[pos + 3u64] = fb0
+            buf[pos + 4u64] = fb1
+            buf[pos + 5u64] = fb2
+            return 6u64
+        }
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        buf[pos] = (48u64 + h1).to_u8()
+        buf[pos + 1u64] = d2[m0]
+        buf[pos + 2u64] = d2[m0 + 1u64]
+        buf[pos + 3u64] = 46u8
+        buf[pos + 4u64] = fb0
+        buf[pos + 5u64] = fb1
+        buf[pos + 6u64] = fb2
+        return 7u64
+    }
+    let k = pos
+    if scaled_i < 0i64 {
+        buf[k] = 45u8
+        k = k + 1u64
+        scaled_i = -scaled_i
+    }
+    let scaled = scaled_i.to_u64()
+    let ip = scaled / 1000u64
+    let frac = scaled - ip * 1000u64
+    if ip < 10u64 {
+        buf[k] = (48u64 + ip).to_u8()
+        k = k + 1u64
+    } else if ip < 100u64 {
+        let m0 = ip * 2u64
+        buf[k] = d2[m0]
+        buf[k + 1u64] = d2[m0 + 1u64]
+        k = k + 2u64
+    } else if ip < 1000u64 {
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        buf[k] = (48u64 + h1).to_u8()
+        buf[k + 1u64] = d2[m0]
+        buf[k + 2u64] = d2[m0 + 1u64]
+        k = k + 3u64
+    } else {
+        k = k + gc_buf_u64(mut buf, k, ip, d2)
+    }
+    buf[k] = 46u8
+    let f0 = frac / 100u64
+    let m = (frac - f0 * 100u64) * 2u64
+    buf[k + 1u64] = (48u64 + f0).to_u8()
+    buf[k + 2u64] = d2[m]
+    buf[k + 3u64] = d2[m + 1u64]
+    (k + 4u64) - pos
+}
+
+@overflow(wrap)
+@inline(always)
+pub fn gc_buf_fixed5(mut buf: [u8; 1024], pos: u64, v: f64, d2: [u8]) -> u64 {
+    let scaled_i = std.f64.round(v * 100000.0).to_i64()
+    // Fast path: 0.00000..=999.99999. pos <= 1000u64 makes every store
+    // `buf[pos .. pos+8]` provably in-bounds, killing the per-byte panic checks.
+    if pos <= 1000u64 && scaled_i >= 0i64 && scaled_i < 100_000_000i64 {
+        let scaled = scaled_i.to_u64()
+        if scaled < 100_000u64 {
+            let f0 = scaled / 10000u64
+            let rem = scaled - f0 * 10000u64
+            let r1 = rem / 100u64
+            let fb0 = (48u64 + f0).to_u8()
+            let m1 = r1 * 2u64
+            let fb1 = d2[m1]
+            let fb2 = d2[m1 + 1u64]
+            let m2 = (rem - r1 * 100u64) * 2u64
+            let fb3 = d2[m2]
+            let fb4 = d2[m2 + 1u64]
+            buf[pos] = 48u8
+            buf[pos + 1u64] = 46u8
+            buf[pos + 2u64] = fb0
+            buf[pos + 3u64] = fb1
+            buf[pos + 4u64] = fb2
+            buf[pos + 5u64] = fb3
+            buf[pos + 6u64] = fb4
+            return 7u64
+        }
+        let ip = scaled / 100000u64
+        let frac = scaled - ip * 100000u64
+        let f0 = frac / 10000u64
+        let rem = frac - f0 * 10000u64
+        let r1 = rem / 100u64
+        let fb0 = (48u64 + f0).to_u8()
+        let m1 = r1 * 2u64
+        let fb1 = d2[m1]
+        let fb2 = d2[m1 + 1u64]
+        let m2 = (rem - r1 * 100u64) * 2u64
+        let fb3 = d2[m2]
+        let fb4 = d2[m2 + 1u64]
+        if ip < 10u64 {
+            buf[pos] = (48u64 + ip).to_u8()
+            buf[pos + 1u64] = 46u8
+            buf[pos + 2u64] = fb0
+            buf[pos + 3u64] = fb1
+            buf[pos + 4u64] = fb2
+            buf[pos + 5u64] = fb3
+            buf[pos + 6u64] = fb4
+            return 7u64
+        }
+        if ip < 100u64 {
+            let m0 = ip * 2u64
+            buf[pos] = d2[m0]
+            buf[pos + 1u64] = d2[m0 + 1u64]
+            buf[pos + 2u64] = 46u8
+            buf[pos + 3u64] = fb0
+            buf[pos + 4u64] = fb1
+            buf[pos + 5u64] = fb2
+            buf[pos + 6u64] = fb3
+            buf[pos + 7u64] = fb4
+            return 8u64
+        }
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        buf[pos] = (48u64 + h1).to_u8()
+        buf[pos + 1u64] = d2[m0]
+        buf[pos + 2u64] = d2[m0 + 1u64]
+        buf[pos + 3u64] = 46u8
+        buf[pos + 4u64] = fb0
+        buf[pos + 5u64] = fb1
+        buf[pos + 6u64] = fb2
+        buf[pos + 7u64] = fb3
+        buf[pos + 8u64] = fb4
+        return 9u64
+    }
+    let k = pos
+    if scaled_i < 0i64 {
+        buf[k] = 45u8
+        k = k + 1u64
+        scaled_i = -scaled_i
+    }
+    let scaled = scaled_i.to_u64()
+    let ip = scaled / 100000u64
+    let frac = scaled - ip * 100000u64
+    if ip < 10u64 {
+        buf[k] = (48u64 + ip).to_u8()
+        k = k + 1u64
+    } else if ip < 100u64 {
+        let m0 = ip * 2u64
+        buf[k] = d2[m0]
+        buf[k + 1u64] = d2[m0 + 1u64]
+        k = k + 2u64
+    } else if ip < 1000u64 {
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        buf[k] = (48u64 + h1).to_u8()
+        buf[k + 1u64] = d2[m0]
+        buf[k + 2u64] = d2[m0 + 1u64]
+        k = k + 3u64
+    } else {
+        k = k + gc_buf_u64(mut buf, k, ip, d2)
+    }
+    buf[k] = 46u8
+    let f0 = frac / 10000u64
+    let rem = frac - f0 * 10000u64
+    let r1 = rem / 100u64
+    let m1 = r1 * 2u64
+    let m2 = (rem - r1 * 100u64) * 2u64
+    buf[k + 1u64] = (48u64 + f0).to_u8()
+    buf[k + 2u64] = d2[m1]
+    buf[k + 3u64] = d2[m1 + 1u64]
+    buf[k + 4u64] = d2[m2]
+    buf[k + 5u64] = d2[m2 + 1u64]
+    (k + 6u64) - pos
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_buf_str_h(mut buf: [u8; 1024], pos: u64, s: [u8], h0: u64) -> (u64, u64) {
+    let h = h0
+    let p = FNV_PRIME
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s[i]
+        buf[pos + i] = b
+        h = (h ^ b.to_u64()) * p
+    }
+    (n, h)
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_buf_u64_h(mut buf: [u8; 1024], pos: u64, v0: u64, d2: [u8], h0: u64) -> (u64, u64) {
+    let p = FNV_PRIME
+    if v0 < 10u64 {
+        let b = (48u64 + v0).to_u8()
+        buf[pos] = b
+        return (1u64, (h0 ^ b.to_u64()) * p)
+    }
+    if v0 < 100u64 {
+        let m = v0 * 2u64
+        let b0 = d2[m]
+        let b1 = d2[m + 1u64]
+        buf[pos] = b0
+        buf[pos + 1u64] = b1
+        let h = (h0 ^ b0.to_u64()) * p
+        return (2u64, (h ^ b1.to_u64()) * p)
+    }
+    let tmp = [0u8; 20]
+    let n: u64 = 20u64
+    let v = v0
+    while v >= 100u64 {
+        let m = (v % 100u64) * 2u64
+        v = v / 100u64
+        n = n - 2u64
+        tmp[n] = d2[m]
+        tmp[n + 1u64] = d2[m + 1u64]
+    }
+    if v >= 10u64 {
+        let m = v * 2u64
+        n = n - 2u64
+        tmp[n] = d2[m]
+        tmp[n + 1u64] = d2[m + 1u64]
+    } else {
+        n = n - 1u64
+        tmp[n] = (48u64 + v).to_u8()
+    }
+    let cnt = 20u64 - n
+    let h = h0
+    for i in 0u64..cnt {
+        let b = tmp[n + i]
+        buf[pos + i] = b
+        h = (h ^ b.to_u64()) * p
+    }
+    (cnt, h)
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_buf_fixed3_h(mut buf: [u8; 1024], pos: u64, v: f64, d2: [u8], h0: u64) -> (u64, u64) {
+    let h = h0
+    let p = FNV_PRIME
+    let scaled_i = std.f64.round(v * 1000.0).to_i64()
+    if pos <= 1000u64 && scaled_i >= 0i64 && scaled_i < 1_000_000i64 {
+        let scaled = scaled_i.to_u64()
+        let ip = scaled / 1000u64
+        let frac = scaled - ip * 1000u64
+        let f0 = frac / 100u64
+        let m = (frac - f0 * 100u64) * 2u64
+        let fb0 = (48u64 + f0).to_u8()
+        let fb1 = d2[m]
+        let fb2 = d2[m + 1u64]
+        if ip < 10u64 {
+            let b0 = (48u64 + ip).to_u8()
+            buf[pos] = b0
+            h = (h ^ b0.to_u64()) * p
+            buf[pos + 1u64] = 46u8
+            h = (h ^ 46u64) * p
+            buf[pos + 2u64] = fb0
+            h = (h ^ fb0.to_u64()) * p
+            buf[pos + 3u64] = fb1
+            h = (h ^ fb1.to_u64()) * p
+            buf[pos + 4u64] = fb2
+            h = (h ^ fb2.to_u64()) * p
+            return (5u64, h)
+        }
+        if ip < 100u64 {
+            let m0 = ip * 2u64
+            let b0 = d2[m0]
+            let b1 = d2[m0 + 1u64]
+            buf[pos] = b0
+            h = (h ^ b0.to_u64()) * p
+            buf[pos + 1u64] = b1
+            h = (h ^ b1.to_u64()) * p
+            buf[pos + 2u64] = 46u8
+            h = (h ^ 46u64) * p
+            buf[pos + 3u64] = fb0
+            h = (h ^ fb0.to_u64()) * p
+            buf[pos + 4u64] = fb1
+            h = (h ^ fb1.to_u64()) * p
+            buf[pos + 5u64] = fb2
+            h = (h ^ fb2.to_u64()) * p
+            return (6u64, h)
+        }
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        let b0 = (48u64 + h1).to_u8()
+        let b1 = d2[m0]
+        let b2 = d2[m0 + 1u64]
+        buf[pos] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[pos + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        buf[pos + 2u64] = b2
+        h = (h ^ b2.to_u64()) * p
+        buf[pos + 3u64] = 46u8
+        h = (h ^ 46u64) * p
+        buf[pos + 4u64] = fb0
+        h = (h ^ fb0.to_u64()) * p
+        buf[pos + 5u64] = fb1
+        h = (h ^ fb1.to_u64()) * p
+        buf[pos + 6u64] = fb2
+        h = (h ^ fb2.to_u64()) * p
+        return (7u64, h)
+    }
+    let k = pos
+    if scaled_i < 0i64 {
+        buf[k] = 45u8
+        h = (h ^ 45u64) * p
+        k = k + 1u64
+        scaled_i = -scaled_i
+    }
+    let scaled = scaled_i.to_u64()
+    let ip = scaled / 1000u64
+    let frac = scaled - ip * 1000u64
+    if ip < 10u64 {
+        let b0 = (48u64 + ip).to_u8()
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        k = k + 1u64
+    } else if ip < 100u64 {
+        let m0 = ip * 2u64
+        let b0 = d2[m0]
+        let b1 = d2[m0 + 1u64]
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[k + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        k = k + 2u64
+    } else if ip < 1000u64 {
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        let b0 = (48u64 + h1).to_u8()
+        let b1 = d2[m0]
+        let b2 = d2[m0 + 1u64]
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[k + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        buf[k + 2u64] = b2
+        h = (h ^ b2.to_u64()) * p
+        k = k + 3u64
+    } else {
+        let t = gc_buf_u64_h(mut buf, k, ip, d2, h)
+        k = k + t.0
+        h = t.1
+    }
+    buf[k] = 46u8
+    h = (h ^ 46u64) * p
+    let f0 = frac / 100u64
+    let m = (frac - f0 * 100u64) * 2u64
+    let fb0 = (48u64 + f0).to_u8()
+    let fb1 = d2[m]
+    let fb2 = d2[m + 1u64]
+    buf[k + 1u64] = fb0
+    h = (h ^ fb0.to_u64()) * p
+    buf[k + 2u64] = fb1
+    h = (h ^ fb1.to_u64()) * p
+    buf[k + 3u64] = fb2
+    h = (h ^ fb2.to_u64()) * p
+    ((k + 4u64) - pos, h)
+}
+
+@overflow(wrap)
+@inline(always)
+fn gc_buf_fixed5_h(mut buf: [u8; 1024], pos: u64, v: f64, d2: [u8], h0: u64) -> (u64, u64) {
+    let h = h0
+    let p = FNV_PRIME
+    let scaled_i = std.f64.round(v * 100000.0).to_i64()
+    if pos <= 1000u64 && scaled_i >= 0i64 && scaled_i < 100_000_000i64 {
+        let scaled = scaled_i.to_u64()
+        if scaled < 100_000u64 {
+            let f0 = scaled / 10000u64
+            let rem = scaled - f0 * 10000u64
+            let r1 = rem / 100u64
+            let fb0 = (48u64 + f0).to_u8()
+            let m1 = r1 * 2u64
+            let fb1 = d2[m1]
+            let fb2 = d2[m1 + 1u64]
+            let m2 = (rem - r1 * 100u64) * 2u64
+            let fb3 = d2[m2]
+            let fb4 = d2[m2 + 1u64]
+            buf[pos] = 48u8
+            h = (h ^ 48u64) * p
+            buf[pos + 1u64] = 46u8
+            h = (h ^ 46u64) * p
+            buf[pos + 2u64] = fb0
+            h = (h ^ fb0.to_u64()) * p
+            buf[pos + 3u64] = fb1
+            h = (h ^ fb1.to_u64()) * p
+            buf[pos + 4u64] = fb2
+            h = (h ^ fb2.to_u64()) * p
+            buf[pos + 5u64] = fb3
+            h = (h ^ fb3.to_u64()) * p
+            buf[pos + 6u64] = fb4
+            h = (h ^ fb4.to_u64()) * p
+            return (7u64, h)
+        }
+        let ip = scaled / 100000u64
+        let frac = scaled - ip * 100000u64
+        let f0 = frac / 10000u64
+        let rem = frac - f0 * 10000u64
+        let r1 = rem / 100u64
+        let fb0 = (48u64 + f0).to_u8()
+        let m1 = r1 * 2u64
+        let fb1 = d2[m1]
+        let fb2 = d2[m1 + 1u64]
+        let m2 = (rem - r1 * 100u64) * 2u64
+        let fb3 = d2[m2]
+        let fb4 = d2[m2 + 1u64]
+        if ip < 10u64 {
+            let b0 = (48u64 + ip).to_u8()
+            buf[pos] = b0
+            h = (h ^ b0.to_u64()) * p
+            buf[pos + 1u64] = 46u8
+            h = (h ^ 46u64) * p
+            buf[pos + 2u64] = fb0
+            h = (h ^ fb0.to_u64()) * p
+            buf[pos + 3u64] = fb1
+            h = (h ^ fb1.to_u64()) * p
+            buf[pos + 4u64] = fb2
+            h = (h ^ fb2.to_u64()) * p
+            buf[pos + 5u64] = fb3
+            h = (h ^ fb3.to_u64()) * p
+            buf[pos + 6u64] = fb4
+            h = (h ^ fb4.to_u64()) * p
+            return (7u64, h)
+        }
+        if ip < 100u64 {
+            let m0 = ip * 2u64
+            let b0 = d2[m0]
+            let b1 = d2[m0 + 1u64]
+            buf[pos] = b0
+            h = (h ^ b0.to_u64()) * p
+            buf[pos + 1u64] = b1
+            h = (h ^ b1.to_u64()) * p
+            buf[pos + 2u64] = 46u8
+            h = (h ^ 46u64) * p
+            buf[pos + 3u64] = fb0
+            h = (h ^ fb0.to_u64()) * p
+            buf[pos + 4u64] = fb1
+            h = (h ^ fb1.to_u64()) * p
+            buf[pos + 5u64] = fb2
+            h = (h ^ fb2.to_u64()) * p
+            buf[pos + 6u64] = fb3
+            h = (h ^ fb3.to_u64()) * p
+            buf[pos + 7u64] = fb4
+            h = (h ^ fb4.to_u64()) * p
+            return (8u64, h)
+        }
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        let b0 = (48u64 + h1).to_u8()
+        let b1 = d2[m0]
+        let b2 = d2[m0 + 1u64]
+        buf[pos] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[pos + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        buf[pos + 2u64] = b2
+        h = (h ^ b2.to_u64()) * p
+        buf[pos + 3u64] = 46u8
+        h = (h ^ 46u64) * p
+        buf[pos + 4u64] = fb0
+        h = (h ^ fb0.to_u64()) * p
+        buf[pos + 5u64] = fb1
+        h = (h ^ fb1.to_u64()) * p
+        buf[pos + 6u64] = fb2
+        h = (h ^ fb2.to_u64()) * p
+        buf[pos + 7u64] = fb3
+        h = (h ^ fb3.to_u64()) * p
+        buf[pos + 8u64] = fb4
+        h = (h ^ fb4.to_u64()) * p
+        return (9u64, h)
+    }
+    let k = pos
+    if scaled_i < 0i64 {
+        buf[k] = 45u8
+        h = (h ^ 45u64) * p
+        k = k + 1u64
+        scaled_i = -scaled_i
+    }
+    let scaled = scaled_i.to_u64()
+    let ip = scaled / 100000u64
+    let frac = scaled - ip * 100000u64
+    if ip < 10u64 {
+        let b0 = (48u64 + ip).to_u8()
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        k = k + 1u64
+    } else if ip < 100u64 {
+        let m0 = ip * 2u64
+        let b0 = d2[m0]
+        let b1 = d2[m0 + 1u64]
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[k + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        k = k + 2u64
+    } else if ip < 1000u64 {
+        let h1 = ip / 100u64
+        let m0 = (ip - h1 * 100u64) * 2u64
+        let b0 = (48u64 + h1).to_u8()
+        let b1 = d2[m0]
+        let b2 = d2[m0 + 1u64]
+        buf[k] = b0
+        h = (h ^ b0.to_u64()) * p
+        buf[k + 1u64] = b1
+        h = (h ^ b1.to_u64()) * p
+        buf[k + 2u64] = b2
+        h = (h ^ b2.to_u64()) * p
+        k = k + 3u64
+    } else {
+        let t = gc_buf_u64_h(mut buf, k, ip, d2, h)
+        k = k + t.0
+        h = t.1
+    }
+    buf[k] = 46u8
+    h = (h ^ 46u64) * p
+    let f0 = frac / 10000u64
+    let rem = frac - f0 * 10000u64
+    let r1 = rem / 100u64
+    let m1 = r1 * 2u64
+    let m2 = (rem - r1 * 100u64) * 2u64
+    let fb0 = (48u64 + f0).to_u8()
+    let fb1 = d2[m1]
+    let fb2 = d2[m1 + 1u64]
+    let fb3 = d2[m2]
+    let fb4 = d2[m2 + 1u64]
+    buf[k + 1u64] = fb0
+    h = (h ^ fb0.to_u64()) * p
+    buf[k + 2u64] = fb1
+    h = (h ^ fb1.to_u64()) * p
+    buf[k + 3u64] = fb2
+    h = (h ^ fb2.to_u64()) * p
+    buf[k + 4u64] = fb3
+    h = (h ^ fb3.to_u64()) * p
+    buf[k + 5u64] = fb4
+    h = (h ^ fb4.to_u64()) * p
+    ((k + 6u64) - pos, h)
+}
+
+@overflow(wrap)
+pub fn gc_flush_h(mut ob: std.bytes.Bytes, h0: u64, buf: [u8; 256], ln: u64) -> u64 {
+    let h = h0
+    let p = FNV_PRIME
+    for i in 0u64..ln {
+        h = (h ^ buf[i].to_u64()) * p
+    }
+    let sv: [u8] = buf[0u64..ln]
+    ob.push_bytes(sv)
+    h
+}
+
+@overflow(wrap)
+pub fn gc_emit_klipper(mp: MotionPlan, layer_count: u32, mut out: GcodeResult) -> i32 {
+    out.bytes = Vec.new<u8>()
+    let est = mp.x.len() * 32u64 + 512u64
+    let ob = std.bytes.Bytes.with_capacity(est)
+    let line = [0u8; 1024]
+    // Materialize the digit-pair table ONCE as a flat [u8; 200] (no SSO
+    // `str` tag): a `str` d2 makes every hot `d2.byte(m)` emit an SSO
+    // discriminant + bounds check, while a [u8] slice view of this array
+    // is a plain ldrb from [sp + off + m] with constant length 200.
+    let d2_str = gc_digits2()
+    let d2_arr = [0u8; 200]
+    for k in 0u64..200u64 {
+        d2_arr[k] = d2_str.byte(k)
+    }
+    let d2: [u8] = d2_arr[0u64..200u64]
+    let ln: u64 = 0u64
+
+    let h = FNV_OFFSET
+    let p = FNV_PRIME
+    let cmds: u64 = 0u64
+    let t = gc_buf_str_h(mut line, ln, "; hw_slicer klipper\nSET_PRINT_STATS_INFO TOTAL_LAYER=", h); ln = ln + t.0; h = t.1
+    t = gc_buf_u64_h(mut line, ln, layer_count.to_u64(), d2, h); ln = ln + t.0; h = t.1
+    t = gc_buf_str_h(mut line, ln, "\nSTART_PRINT EXTRUDER_TEMP=215 BED_TEMP=60 X0=", h); ln = ln + t.0; h = t.1
+    t = gc_buf_fixed3_h(mut line, ln, mp.min_x_mm, d2, h); ln = ln + t.0; h = t.1
+    t = gc_buf_str_h(mut line, ln, " Y0=", h); ln = ln + t.0; h = t.1
+    t = gc_buf_fixed3_h(mut line, ln, mp.min_y_mm, d2, h); ln = ln + t.0; h = t.1
+    t = gc_buf_str_h(mut line, ln, " X1=", h); ln = ln + t.0; h = t.1
+    t = gc_buf_fixed3_h(mut line, ln, mp.max_x_mm, d2, h); ln = ln + t.0; h = t.1
+    t = gc_buf_str_h(mut line, ln, " Y1=", h); ln = ln + t.0; h = t.1
+    t = gc_buf_fixed3_h(mut line, ln, mp.max_y_mm, d2, h); ln = ln + t.0; h = t.1
+    t = gc_buf_str_h(mut line, ln, "\nG21\nG90\nM83\nSET_VELOCITY_LIMIT VELOCITY=300 ACCEL=5000 SQUARE_CORNER_VELOCITY=5 MINIMUM_CRUISE_RATIO=0.5\n", h); ln = ln + t.0; h = t.1
+    cmds = cmds + 7u64
+
+    let n = mp.x.len()
+    let m_layer: [u32] = mp.layer.view_of()
+    let m_kind: [u8] = mp.kind.view_of()
+    let m_x: [f64] = mp.x.view_of()
+    let m_y: [f64] = mp.y.view_of()
+    let m_z: [f64] = mp.z.view_of()
+    let m_e: [f64] = mp.e.view_of()
+    let m_f: [f64] = mp.f.view_of()
+    let last_layer: u32 = 0xffff_ffffu32
+    let last_kind: u8 = 255u8
+    let last_f_i: i64 = -1i64
+    let last_z_um: i64 = -1_000_000i64
+    let last_f_raw: f64 = -1.0e300
+    let cur_f_i: i64 = -1i64
+    let last_z_raw: f64 = -1.0e300
+    let cur_z_um: i64 = -1_000_000i64
+    let fan_on = false
+
+    for i in 0u64..n {
+        let li = m_layer[i]
+        let knd = m_kind[i]
+        if knd != MP_RETRACT && knd != MP_TRAVEL && li != last_layer {
+            last_layer = li
+            t = gc_buf_str_h(mut line, ln, ";LAYER:", h); ln = ln + t.0; h = t.1
+            t = gc_buf_u64_h(mut line, ln, li.to_u64(), d2, h); ln = ln + t.0; h = t.1
+            t = gc_buf_str_h(mut line, ln, "\nSET_PRINT_STATS_INFO CURRENT_LAYER=", h); ln = ln + t.0; h = t.1
+            t = gc_buf_u64_h(mut line, ln, li.to_u64() + 1u64, d2, h); ln = ln + t.0; h = t.1
+            line[ln] = 10u8; h = (h ^ 10u64) * p; ln = ln + 1u64
+            cmds = cmds + 1u64
+            if !fan_on && li >= 1u32 {
+                fan_on = true
+                t = gc_buf_str_h(mut line, ln, "M106 S255\n", h); ln = ln + t.0; h = t.1
+                cmds = cmds + 1u64
+            }
+        }
+        if knd != last_kind {
+            last_kind = knd
+            if knd == MP_WALL_OUTER { t = gc_buf_str_h(mut line, ln, ";TYPE:Outer wall\n", h); ln = ln + t.0; h = t.1 }
+            else if knd == MP_WALL_INNER { t = gc_buf_str_h(mut line, ln, ";TYPE:Inner wall\n", h); ln = ln + t.0; h = t.1 }
+            else if knd == MP_SKIN { t = gc_buf_str_h(mut line, ln, ";TYPE:Top surface\n", h); ln = ln + t.0; h = t.1 }
+            else if knd == MP_INFILL { t = gc_buf_str_h(mut line, ln, ";TYPE:Internal infill\n", h); ln = ln + t.0; h = t.1 }
+        }
+        let x = m_x[i]
+        let y = m_y[i]
+        let z = m_z[i]
+        let e = m_e[i]
+        let fv = m_f[i]
+        if fv != last_f_raw {
+            last_f_raw = fv
+            cur_f_i = std.f64.round(fv).to_i64()
+        }
+        let f_i = cur_f_i
+        if z != last_z_raw {
+            last_z_raw = z
+            cur_z_um = std.f64.round(z * 1000.0).to_i64()
+        }
+        let z_um = cur_z_um
+
+        if knd == MP_RETRACT || knd == MP_UNRETRACT {
+            line[ln] = 71u8; h = (h ^ 71u64) * p
+            line[ln + 1u64] = 49u8; h = (h ^ 49u64) * p
+            line[ln + 2u64] = 32u8; h = (h ^ 32u64) * p
+            line[ln + 3u64] = 69u8; h = (h ^ 69u64) * p
+            ln = ln + 4u64
+            t = gc_buf_fixed5_h(mut line, ln, e, d2, h); ln = ln + t.0; h = t.1
+            if f_i != last_f_i {
+                line[ln] = 32u8; h = (h ^ 32u64) * p
+                line[ln + 1u64] = 70u8; h = (h ^ 70u64) * p
+                ln = ln + 2u64
+                t = gc_buf_u64_h(mut line, ln, f_i.to_u64(), d2, h); ln = ln + t.0; h = t.1
+                last_f_i = f_i
+            }
+            line[ln] = 10u8; h = (h ^ 10u64) * p; ln = ln + 1u64
+            if ln >= 864u64 { let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64 }
+            cmds = cmds + 1u64
+            continue
+        }
+
+        let b1: u8 = if knd == MP_TRAVEL { 48u8 } else { 49u8 }
+        line[ln] = 71u8; h = (h ^ 71u64) * p
+        line[ln + 1u64] = b1; h = (h ^ b1.to_u64()) * p
+        line[ln + 2u64] = 32u8; h = (h ^ 32u64) * p
+        line[ln + 3u64] = 88u8; h = (h ^ 88u64) * p
+        ln = ln + 4u64
+        t = gc_buf_fixed3_h(mut line, ln, x, d2, h); ln = ln + t.0; h = t.1
+        line[ln] = 32u8; h = (h ^ 32u64) * p
+        line[ln + 1u64] = 89u8; h = (h ^ 89u64) * p
+        ln = ln + 2u64
+        t = gc_buf_fixed3_h(mut line, ln, y, d2, h); ln = ln + t.0; h = t.1
+        if z_um != last_z_um {
+            line[ln] = 32u8; h = (h ^ 32u64) * p
+            line[ln + 1u64] = 90u8; h = (h ^ 90u64) * p
+            ln = ln + 2u64
+            t = gc_buf_fixed3_h(mut line, ln, z, d2, h); ln = ln + t.0; h = t.1
+            last_z_um = z_um
+        }
+        if knd != MP_TRAVEL {
+            line[ln] = 32u8; h = (h ^ 32u64) * p
+            line[ln + 1u64] = 69u8; h = (h ^ 69u64) * p
+            ln = ln + 2u64
+            t = gc_buf_fixed5_h(mut line, ln, e, d2, h); ln = ln + t.0; h = t.1
+        }
+        if f_i != last_f_i {
+            line[ln] = 32u8; h = (h ^ 32u64) * p
+            line[ln + 1u64] = 70u8; h = (h ^ 70u64) * p
+            ln = ln + 2u64
+            t = gc_buf_u64_h(mut line, ln, f_i.to_u64(), d2, h); ln = ln + t.0; h = t.1
+            last_f_i = f_i
+        }
+        line[ln] = 10u8; h = (h ^ 10u64) * p; ln = ln + 1u64
+        if ln >= 864u64 { let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv); ln = 0u64 }
+        cmds = cmds + 1u64
+    }
+
+    t = gc_buf_str_h(mut line, ln, "END_PRINT\n", h); ln = ln + t.0; h = t.1
+    cmds = cmds + 1u64
+    if ln > 0u64 { let sv: [u8] = line[0u64..ln]; ob.push_bytes(sv) }
+    out.bytes = std.bytes.Bytes.into_vec(move ob)
+
+    out.cmd_count = cmds
+    out.gcode_hash = h
+    0i32
+}

@@ -1,0 +1,1674 @@
+namespace blood_slice
+
+// Faithful Blood 0.0.19 port of hw_printer/slicer/src/toolpath/{plan,parse,path}.odin
+// (mirroring odin_cmp/toolpath.odin 1:1 for exact bit-level IEEE-754 parity).
+
+const TP_LOOKAHEAD_FLUSH_TIME: f64 = 1.000
+const TP_BUFFER_TIME_HIGH: f64 = 1.0
+const TP_QUEUE_MOVES_MAX: u64 = 8192u64
+const TP_UNLIMITED_ACCEL: f64 = 99999999.9
+const TP_UNLIMITED_V2: f64 = 999999999.9
+const TP_DWELL_SECONDS_MAX: f64 = 1000000000.0
+const TP_LINE_BYTES_MAX: u64 = 1024u64
+const TP_TONE_DEFAULT: u8 = 200u8
+const TP_F32_MAX: f64 = 3.4028234663852886e38
+const TP_F64_MAX: f64 = 1.7976931348623157e308
+const TP_SQRT_TWO: f64 = 1.41421356237309504880
+const TP_PI: f64 = 3.14159265358979323846
+
+@derive(Copy)
+pub struct TpLimits {
+    pub max_velocity: f64,
+    pub max_accel: f64,
+    pub square_corner_velocity: f64,
+    pub minimum_cruise_ratio: f64,
+    pub max_z_velocity: f64,
+    pub max_z_accel: f64,
+    pub max_extrude_only_velocity: f64,
+    pub max_extrude_only_accel: f64,
+    pub instantaneous_corner_velocity: f64,
+    pub arc_resolution: f64,
+    pub filament_diameter: f64,
+}
+
+pub fn TpLimits.default() -> TpLimits {
+    TpLimits {
+        max_velocity: 300.0,
+        max_accel: 5000.0,
+        square_corner_velocity: 5.0,
+        minimum_cruise_ratio: 0.5,
+        max_z_velocity: 15.0,
+        max_z_accel: 100.0,
+        max_extrude_only_velocity: 60.0,
+        max_extrude_only_accel: 5000.0,
+        instantaneous_corner_velocity: 1.0,
+        arc_resolution: 0.05,
+        filament_diameter: 1.75,
+    }
+}
+
+@derive(Copy)
+pub struct TpDeposit {
+    pub p0x: f32, pub p0y: f32, pub p0z: f32,
+    pub p1x: f32, pub p1y: f32, pub p1z: f32,
+    pub t0: f64, pub t1: f64,
+    pub width: f32, pub height: f32,
+    pub tone: u8,
+}
+
+@derive(Copy)
+pub struct TpMove {
+    pub time: f64,
+    pub offset: i64,
+    pub sx: f32, pub sy: f32, pub sz: f32,
+    pub dx: f32, pub dy: f32, pub dz: f32,
+    pub start_v: f32, pub cruise_v: f32, pub accel: f32,
+    pub accel_t: f32, pub cruise_t: f32, pub decel_t: f32,
+    pub barrier: bool,
+}
+
+@derive(Copy)
+struct TpPending {
+    pub max_start_v2: f64,
+    pub max_cruise_v2: f64,
+    pub delta_v2: f64,
+    pub max_mcr_start_v2: f64,
+    pub mcr_delta_v2: f64,
+    pub move_d: f64,
+    pub accel: f64,
+    pub offset: i64,
+}
+
+@derive(Copy)
+struct TpPendingCold {
+    pub sx: f64, pub sy: f64, pub sz: f64,
+    pub rx: f64, pub ry: f64, pub rz: f64,
+    pub width: f32, pub height: f32,
+    pub tone: u8,
+    pub barrier: bool,
+}
+
+@derive(Copy)
+struct TpPrev {
+    pub rx: f64, pub ry: f64, pub rz: f64,
+    pub e_r: f64,
+    pub junction_deviation: f64,
+    pub kinematic: bool,
+}
+
+@derive(Copy)
+// 16 B: `cruise_v2 < 0.0` encodes `!has_cruise` (v^2 >= 0.0 always), and
+// `next_start_v2` is `p.junctions[k + 1u64].start_v2` (or 0.0 when k + 1u64 == q_len).
+struct TpJunction {
+    pub start_v2: f64,
+    pub cruise_v2: f64,
+}
+
+pub struct TpPath {
+    pub moves: Vec<TpMove>,
+    pub move_cap: u64,
+    pub count: u64,
+    queue: Vec<TpPending>,
+    queue_cold: Vec<TpPendingCold>,
+    queue_head: u64,
+    prev: TpPrev,
+    enq_seq: u64,
+    commit_seq: u64,
+    dwell_seq: u64,
+    dwell_val: f64,
+    junctions: Vec<TpJunction>,
+    pub junction_flush: f64,
+    pub cursor_time: f64,
+    pub next_dwell: f64,
+    pub next_barrier: bool,
+    pub limits: TpLimits,
+    pub junction_deviation: f64,
+    pub mcr_pseudo_accel: f64,
+    pub half_inv_max_accel: f64,
+    pub last0: f64, pub last1: f64, pub last2: f64, pub last3: f64,
+    pub base0: f64, pub base1: f64, pub base2: f64, pub base3: f64,
+    pub cmd0: f64, pub cmd1: f64, pub cmd2: f64, pub cmd3: f64,
+    pub absolute: bool,
+    pub absolute_e: bool,
+    pub speed: f64,
+    pub speed_factor: f64,
+    pub extrude_factor: f64,
+    line: Vec<u8>,
+    line_len: u64,
+    line_offset: i64,
+    line_overflow: bool,
+    pub parsed: i64,
+    pub finished: bool,
+    pub deposits: Vec<TpDeposit>,
+    pub record_deposits: bool,
+    pub record_moves: bool,
+    pub layer_z: f64,
+    pub layer_height: f64,
+    pub tone: u8,
+    pub dt_log_on: bool,
+    pub dt_log: Vec<f64>,
+}
+
+fn tp_limits_changed(mut p: TpPath) {
+    let scv = p.limits.square_corner_velocity
+    p.junction_deviation = scv * scv * (TP_SQRT_TWO - 1.0) / p.limits.max_accel
+    p.mcr_pseudo_accel = p.limits.max_accel * (1.0 - p.limits.minimum_cruise_ratio)
+    p.half_inv_max_accel = 0.5 / p.limits.max_accel
+}
+
+pub fn TpPath.new(capacity: u64, limits: TpLimits, record_deposits: bool, record_moves: bool) -> TpPath {
+    let moves = Vec.new<TpMove>()
+    if record_moves {
+        moves.reserve(capacity)
+        let z = TpMove {
+            time: 0.0, offset: 0i64,
+            sx: 0.0f32, sy: 0.0f32, sz: 0.0f32,
+            dx: 0.0f32, dy: 0.0f32, dz: 0.0f32,
+            start_v: 0.0f32, cruise_v: 0.0f32, accel: 0.0f32,
+            accel_t: 0.0f32, cruise_t: 0.0f32, decel_t: 0.0f32,
+            barrier: false,
+        }
+        for _ in 0u64..capacity { moves.push(z) }
+    }
+    let line = Vec.new<u8>()
+    for _ in 0u64..TP_LINE_BYTES_MAX { line.push(0u8) }
+    let p = TpPath {
+        moves: moves,
+        move_cap: if record_moves { capacity } else { 0u64 },
+        count: 0u64,
+        queue: Vec.new<TpPending>(),
+        queue_cold: Vec.new<TpPendingCold>(),
+        queue_head: 0u64,
+        prev: TpPrev {
+            rx: 0.0, ry: 0.0, rz: 0.0,
+            e_r: 0.0,
+            junction_deviation: 0.0,
+            kinematic: false,
+        },
+        enq_seq: 0u64,
+        commit_seq: 0u64,
+        dwell_seq: 0xffff_ffff_ffff_ffffu64,
+        dwell_val: 0.0,
+        junctions: Vec.new<TpJunction>(),
+        junction_flush: TP_BUFFER_TIME_HIGH,
+        cursor_time: 0.0,
+        next_dwell: 0.0,
+        next_barrier: false,
+        limits: limits,
+        junction_deviation: 0.0,
+        mcr_pseudo_accel: 0.0,
+        half_inv_max_accel: 0.5 / limits.max_accel,
+        last0: 0.0, last1: 0.0, last2: 0.0, last3: 0.0,
+        base0: 0.0, base1: 0.0, base2: 0.0, base3: 0.0,
+        cmd0: 0.0, cmd1: 0.0, cmd2: 0.0, cmd3: 0.0,
+        absolute: true,
+        absolute_e: true,
+        speed: 25.0,
+        speed_factor: 1.0 / 60.0,
+        extrude_factor: 1.0,
+        line: line,
+        line_len: 0u64,
+        line_offset: 0i64,
+        line_overflow: false,
+        parsed: 0i64,
+        finished: false,
+        deposits: Vec.new<TpDeposit>(),
+        record_deposits: record_deposits,
+        record_moves: record_moves,
+        layer_z: 0.0,
+        layer_height: 0.0,
+        tone: TP_TONE_DEFAULT,
+        dt_log_on: false,
+        dt_log: Vec.new<f64>(),
+    }
+    tp_limits_changed(mut p)
+    p.queue.reserve(1024u64)
+    p.junctions.reserve(1024u64)
+    p
+}
+
+fn tp_min2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn tp_max2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn tp_clamp(v: f64, lo: f64, hi: f64) -> f64 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+fn tp_is_space(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+fn tp_is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+fn tp_is_upper(c: u8) -> bool { c >= 65u8 && c <= 90u8 }
+
+fn tp_to_upper(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+fn tp_eq_str(data: [u8], lo: u64, hi: u64, target: [u8]) -> bool {
+    let n = hi - lo
+    if n != target.len() { return false }
+    for i in 0u64..n {
+        if data[lo + i] != target[i] { return false }
+    }
+    true
+}
+
+fn tp_contains_ci(data: [u8], lo: u64, hi: u64, sub: [u8]) -> bool {
+    let n = hi - lo
+    let m = sub.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let first = sub[0]
+    if first >= 65u8 && first <= 90u8 { first = first + 32u8 }
+    let lim = n - m + 1u64
+    for i in 0u64..lim {
+        let c = data[lo + i]
+        if c >= 65u8 && c <= 90u8 { c = c + 32u8 }
+        if c == first {
+            let ok = true
+            for j in 1u64..m {
+                let a = data[lo + i + j]
+                let b = sub[j]
+                if a >= 65u8 && a <= 90u8 { a = a + 32u8 }
+                if b >= 65u8 && b <= 90u8 { b = b + 32u8 }
+                if a != b { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+// Fast allocation-free ASCII float parser matching standard decimal + exponent syntax.
+fn tp_parse_f64(data: [u8], lo0: u64, hi0: u64) -> (f64, bool) {
+    if hi0 > data.len() { return (0.0, false) }
+    let lo = lo0
+    let hi = hi0
+    while lo < hi && tp_is_space(data[lo]) { lo = lo + 1u64 }
+    while hi > lo && tp_is_space(data[hi - 1u64]) { hi = hi - 1u64 }
+    if lo >= hi { return (0.0, false) }
+    let neg = false
+    if data[lo] == 45u8 { neg = true; lo = lo + 1u64 }
+    else if data[lo] == 43u8 { lo = lo + 1u64 }
+    if lo >= hi { return (0.0, false) }
+    let digits_val: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let have_digit = false
+    let overflow = false
+    while lo < hi && tp_is_digit(data[lo]) {
+        have_digit = true
+        let d = (data[lo] - 48u8).to_u64()
+        if digits_val < 1_000_000_000_000_000_000u64 {
+            digits_val = digits_val * 10u64 + d
+        } else {
+            overflow = true
+        }
+        lo = lo + 1u64
+    }
+    if lo < hi && data[lo] == 46u8 {
+        lo = lo + 1u64
+        while lo < hi && tp_is_digit(data[lo]) {
+            have_digit = true
+            let d = (data[lo] - 48u8).to_u64()
+            if !overflow && digits_val < 1_000_000_000_000_000_000u64 {
+                digits_val = digits_val * 10u64 + d
+                frac_digits = frac_digits + 1u64
+            } else {
+                overflow = true
+            }
+            lo = lo + 1u64
+        }
+    }
+    if !have_digit { return (0.0, false) }
+    let val = digits_val.to_f64()
+    if frac_digits == 3u64 { val = val / 1000.0 }
+    else if frac_digits == 5u64 { val = val / 100000.0 }
+    else if frac_digits > 0u64 {
+        let f_div: f64 = 1.0
+        let fd = frac_digits
+        while fd > 0u64 { f_div = f_div * 10.0; fd = fd - 1u64 }
+        val = val / f_div
+    }
+    if overflow { return (0.0, false) }
+    if lo < hi && (data[lo] == 101u8 || data[lo] == 69u8) {
+        lo = lo + 1u64
+        let eneg = false
+        if lo < hi && data[lo] == 45u8 { eneg = true; lo = lo + 1u64 }
+        else if lo < hi && data[lo] == 43u8 { lo = lo + 1u64 }
+        let exp: i64 = 0i64
+        let eok = false
+        while lo < hi && tp_is_digit(data[lo]) {
+            eok = true
+            if exp < 400i64 { exp = exp * 10i64 + (data[lo] - 48u8).to_i64() }
+            lo = lo + 1u64
+        }
+        if !eok { return (0.0, false) }
+        let pow: f64 = 1.0
+        let k = exp
+        while k > 0i64 { pow = pow * 10.0; k = k - 1i64 }
+        val = if eneg { val / pow } else { val * pow }
+    }
+    if lo != hi { return (0.0, false) }
+    if neg { val = -val }
+    if std.f64.is_nan(val) || std.f64.is_infinite(val) { return (0.0, false) }
+    (val, true)
+}
+
+@inline(always)
+fn tp_limit_speed(mut m: TpPending, min_move_t: f64, speed: f64, accel: f64) -> f64 {
+    if !(speed > 0.0 && speed <= TP_F64_MAX && accel > 0.0 && accel <= TP_F64_MAX) { return min_move_t }
+    let speed2 = speed * speed
+    let mmt = min_move_t
+    if speed2 < m.max_cruise_v2 {
+        m.max_cruise_v2 = speed2
+        mmt = m.move_d / speed
+    }
+    m.accel = tp_min2(m.accel, accel)
+    m.delta_v2 = 2.0 * m.move_d * m.accel
+    m.mcr_delta_v2 = tp_min2(m.mcr_delta_v2, m.delta_v2)
+    mmt
+}
+
+@inline(always)
+fn tp_calc_junction(
+    p: TpPath,
+    mut m: TpPending,
+    prev: TpPrev,
+    prev_hot: TpPending,
+    rx: f64, ry: f64, rz: f64,
+    e_r: f64, jd: f64, kinematic: bool,
+) {
+    if !kinematic || !prev.kinematic { return }
+    let extruder_v2 = m.max_cruise_v2
+    let diff_r = e_r - prev.e_r
+    if diff_r != 0.0 {
+        let v = p.limits.instantaneous_corner_velocity / std.f64.abs(diff_r)
+        extruder_v2 = v * v
+    }
+    let max_start_v2 = tp_min2(
+        tp_min2(m.max_cruise_v2, prev_hot.max_cruise_v2),
+        tp_min2(TP_UNLIMITED_V2, tp_min2(prev_hot.max_start_v2 + prev_hot.delta_v2, extruder_v2)),
+    )
+    let cos_theta = -(rx * prev.rx + ry * prev.ry + rz * prev.rz)
+    let sin_theta_d2 = std.f64.sqrt(tp_max2(0.5 * (1.0 - cos_theta), 0.0))
+    let cos_theta_d2 = std.f64.sqrt(tp_max2(0.5 * (1.0 + cos_theta), 0.0))
+    let one_minus_sin = 1.0 - sin_theta_d2
+    if one_minus_sin > 0.0 && cos_theta_d2 > 0.0 {
+        let r_jd = sin_theta_d2 / one_minus_sin
+        let move_jd_v2 = r_jd * jd * m.accel
+        let pmove_jd_v2 = if m.accel == prev_hot.accel && jd == prev.junction_deviation {
+            move_jd_v2
+        } else {
+            r_jd * prev.junction_deviation * prev_hot.accel
+        }
+        let quarter_tan = 0.25 * sin_theta_d2 / cos_theta_d2
+        max_start_v2 = tp_min2(max_start_v2, tp_min2(move_jd_v2, pmove_jd_v2))
+        max_start_v2 = tp_min2(max_start_v2, tp_min2(m.delta_v2, prev_hot.delta_v2) * quarter_tan)
+    }
+    m.max_start_v2 = max_start_v2
+    m.max_mcr_start_v2 = tp_min2(max_start_v2, prev_hot.max_mcr_start_v2 + prev_hot.mcr_delta_v2)
+}
+
+fn tp_bead_shape(mut p: TpPath, e_r: f64, z: f64) -> (f32, f32, u8) {
+    if z > p.layer_z + 1e-3 {
+        p.layer_height = if p.layer_z > 0.0 { z - p.layer_z } else { z }
+        p.layer_z = z
+    } else if z < p.layer_z - 1e-3 {
+        p.layer_z = z
+    }
+    let height = tp_clamp(p.layer_height, 0.04, 1.2)
+    let radius = 0.5 * p.limits.filament_diameter
+    let area = e_r * TP_PI * radius * radius
+    let h32 = height.to_f32()
+    let w32 = tp_clamp(area / height, 0.05, 3.0).to_f32()
+    (w32, h32, p.tone)
+}
+
+fn tp_commit(mut p: TpPath, m: TpPending, cold_idx: u64, start_v2: f64, cruise_v2: f64, end_v2: f64) {
+    let ring = p.move_cap
+    if p.record_moves && ring == 0u64 { return }
+    let half_inv_accel = if start_v2 == cruise_v2 && end_v2 == cruise_v2 {
+        0.0
+    } else if m.accel == p.limits.max_accel {
+        p.half_inv_max_accel
+    } else {
+        0.5 / m.accel
+    }
+    let accel_d = if start_v2 != cruise_v2 { (cruise_v2 - start_v2) * half_inv_accel } else { 0.0 }
+    let decel_d = if cruise_v2 != end_v2 { (cruise_v2 - end_v2) * half_inv_accel } else { 0.0 }
+    let cruise_d = m.move_d - accel_d - decel_d
+    let cruise_v = std.f64.sqrt(tp_max2(cruise_v2, 0.0))
+    let start_v = if start_v2 == cruise_v2 { cruise_v } else { std.f64.sqrt(tp_max2(start_v2, 0.0)) }
+    let end_v = if end_v2 == cruise_v2 { cruise_v } else { std.f64.sqrt(tp_max2(end_v2, 0.0)) }
+    if cruise_v.to_f32() == 0.0f32 { cruise_v = tp_min2(0.001, std.f64.sqrt(m.max_cruise_v2)) }
+    let accel_t = if accel_d != 0.0 && start_v + cruise_v > 0.0 { accel_d / ((start_v + cruise_v) * 0.5) } else { 0.0 }
+    let cruise_t = cruise_d / cruise_v
+    let decel_t = if decel_d != 0.0 && end_v + cruise_v > 0.0 { decel_d / ((end_v + cruise_v) * 0.5) } else { 0.0 }
+    if !(std.f64.abs(accel_t) <= TP_F32_MAX && std.f64.abs(cruise_t) <= TP_F32_MAX && std.f64.abs(decel_t) <= TP_F32_MAX) { return }
+    let start_time = p.cursor_time
+    if p.commit_seq == p.dwell_seq {
+        let dwell = p.dwell_val
+        p.dwell_seq = 0xffff_ffff_ffff_ffffu64
+        p.dwell_val = 0.0
+        if !(dwell > 0.0) {
+            dwell = 0.0
+        } else if dwell > TP_DWELL_SECONDS_MAX {
+            dwell = TP_DWELL_SECONDS_MAX
+        }
+        start_time = start_time + dwell
+    }
+    let at32 = tp_max2(accel_t, 0.0).to_f32()
+    let ct32 = tp_max2(cruise_t, 0.0).to_f32()
+    let dt32 = tp_max2(decel_t, 0.0).to_f32()
+    let dt = at32.to_f64() + ct32.to_f64() + dt32.to_f64()
+    let end_time = start_time + dt
+    if std.f64.is_nan(end_time) || std.f64.is_infinite(end_time) { return }
+    if p.dt_log_on && m.offset != 0i64 {
+        p.dt_log.push(dt)
+    }
+    if !p.record_moves && !p.record_deposits {
+        p.cursor_time = end_time
+        p.count = p.count + 1u64
+        return
+    }
+    let cold = p.queue_cold[cold_idx]
+    if p.record_moves {
+        let slot = p.count % ring
+        p.moves[slot] = TpMove {
+            time: start_time, offset: m.offset,
+            sx: cold.sx.to_f32(), sy: cold.sy.to_f32(), sz: cold.sz.to_f32(),
+            dx: cold.rx.to_f32(), dy: cold.ry.to_f32(), dz: cold.rz.to_f32(),
+            start_v: start_v.to_f32(), cruise_v: cruise_v.to_f32(), accel: m.accel.to_f32(),
+            accel_t: at32, cruise_t: ct32, decel_t: dt32,
+            barrier: cold.barrier,
+        }
+    }
+    p.cursor_time = end_time
+    if p.record_deposits && cold.width > 0.0f32 {
+        p.deposits.push(TpDeposit {
+            p0x: cold.sx.to_f32(), p0y: cold.sy.to_f32(), p0z: cold.sz.to_f32(),
+            p1x: (cold.sx + cold.rx * m.move_d).to_f32(),
+            p1y: (cold.sy + cold.ry * m.move_d).to_f32(),
+            p1z: (cold.sz + cold.rz * m.move_d).to_f32(),
+            t0: start_time, t1: end_time,
+            width: cold.width, height: cold.height, tone: cold.tone,
+        })
+    }
+    p.count = p.count + 1u64
+}
+
+pub fn tp_flush(mut p: TpPath, lazy: bool) {
+    p.junction_flush = TP_LOOKAHEAD_FLUSH_TIME
+    let head = p.queue_head
+    let q_total = p.queue.len()
+    let q_len = q_total - head
+    if q_len == 0u64 { return }
+    let update_flush_count = lazy
+    let flush_count = q_len
+    // One reservation for the whole flush window: the `while` below is the
+    // hottest loop in `tp_flush` (#1 in the profile), and an un-reserved push
+    // pays a growth check (and, at the geometric boundary, a realloc + copy)
+    // on every remaining element. `reserve` only grows the allocation; the
+    // element values written below are unchanged, so this is bit-exact.
+    let jns_len = p.junctions.len()
+    if jns_len < flush_count { p.junctions.reserve(flush_count - jns_len) }
+    while p.junctions.len() < flush_count {
+        p.junctions.push(TpJunction { start_v2: 0.0, cruise_v2: -1.0 })
+    }
+    let next_start_v2: f64 = 0.0
+    let next_mcr_start_v2: f64 = 0.0
+    let peak_cruise_v2: f64 = 0.0
+    let pending_cv2_assign: u64 = 0u64
+    let i = flush_count
+    let q_ro_full: [TpPending] = p.queue.view_of()
+    let q_ro: [TpPending] = q_ro_full[head..q_total]
+    let jns_m: [TpJunction] = std.Vec.view_of_mut(mut p.junctions)
+    while i > 0u64 {
+        i = i - 1u64
+        let m = q_ro[i]
+        // `m` is a by-value copy of the queued `TpPending`, so every field load
+        // below is a register read; hoisting `mcr_delta_v2` out of the `if`
+        // keeps the (identical) value in a register instead of reloading it
+        // from the copy on both sides of the compare.
+        let mcr_delta_v2 = m.mcr_delta_v2
+        let reachable_start_v2 = next_start_v2 + m.delta_v2
+        let start_v2 = tp_min2(m.max_start_v2, reachable_start_v2)
+        // Register-resident `-1.0` sentinel ("cruise not clamped") and a single
+        // struct store: the old code materialized the junction, conditionally
+        // mutated `j.cruise_v2`, then copied the whole struct to `jns_m[i]`.
+        // Same bits, one store.
+        let cv2: f64 = -1.0
+        pending_cv2_assign = pending_cv2_assign + 1u64
+        let reach_mcr_start_v2 = next_mcr_start_v2 + mcr_delta_v2
+        let mcr_start_v2 = tp_min2(m.max_mcr_start_v2, reach_mcr_start_v2)
+        if mcr_start_v2 < reach_mcr_start_v2 {
+            if mcr_start_v2 + mcr_delta_v2 > next_mcr_start_v2 || pending_cv2_assign > 1u64 {
+                if update_flush_count && peak_cruise_v2 != 0.0 {
+                    flush_count = i + pending_cv2_assign
+                    update_flush_count = false
+                }
+                peak_cruise_v2 = (mcr_start_v2 + reach_mcr_start_v2) * 0.5
+            }
+            cv2 = tp_min2(tp_min2((start_v2 + reachable_start_v2) * 0.5, m.max_cruise_v2), peak_cruise_v2)
+            pending_cv2_assign = 0u64
+        }
+        jns_m[i] = TpJunction { start_v2: start_v2, cruise_v2: cv2 }
+        next_start_v2 = start_v2
+        next_mcr_start_v2 = mcr_start_v2
+    }
+    if update_flush_count || flush_count == 0u64 { return }
+    let has_cold = p.record_moves || p.record_deposits
+    let prev_cruise_v2 = 0.0
+    // Both commit paths walk the very same two views: `p.junctions` is fully
+    // written by the backward pass above, and `p.queue`/`p.queue_head` are
+    // untouched until the compaction at the end of this function. Taking
+    // `jns_ro` (previously re-taken inside the hot branch) and `q_ro` (already
+    // taken for the backward pass) once here removes a redundant field reload
+    // per flush and lets the cold fallback reuse them too. `q_len_m1` keeps the
+    // `k + 1 < q_len` bound out of the loop body (`flush_count <= q_len >= 1`).
+    let jns_ro: [TpJunction] = p.junctions.view_of()
+    let q_len_m1 = q_len - 1u64
+    if !has_cold {
+        let cursor_time = p.cursor_time
+        let count = p.count
+        let commit_seq = p.commit_seq
+        let dwell_seq = p.dwell_seq
+        let max_accel = p.limits.max_accel
+        let half_inv_max_accel = p.half_inv_max_accel
+        let dt_log_on = p.dt_log_on
+        let prev_end_v2: f64 = -1.0
+        let prev_end_v: f64 = 0.0
+        let cv_cache_v2: f64 = -1.0
+        let cv_cache_v: f64 = 0.0
+        let cur_s_v2 = jns_ro[0].start_v2
+        for k in 0u64..flush_count {
+            let j = jns_ro[k]
+            let cruise_v2 = if j.cruise_v2 >= 0.0 { j.cruise_v2 } else { tp_min2(prev_cruise_v2, cur_s_v2) }
+            let next_s_v2 = if k < q_len_m1 { jns_ro[k + 1u64].start_v2 } else { 0.0 }
+            let start_v2 = tp_min2(cur_s_v2, cruise_v2)
+            let end_v2 = tp_min2(next_s_v2, cruise_v2)
+            cur_s_v2 = next_s_v2
+            let m = q_ro[k]
+            let cruise_v: f64 = 0.0
+            if cruise_v2 == prev_end_v2 {
+                cruise_v = prev_end_v
+            } else if cruise_v2 == cv_cache_v2 {
+                cruise_v = cv_cache_v
+            } else {
+                cruise_v = std.f64.sqrt(cruise_v2)
+                cv_cache_v2 = cruise_v2
+                cv_cache_v = cruise_v
+            }
+            let ok = true
+            let dt = 0.0
+            let start_time = cursor_time
+            if start_v2 == cruise_v2 && end_v2 == cruise_v2 {
+                prev_end_v2 = end_v2
+                prev_end_v = cruise_v
+                if cruise_v.to_f32() == 0.0f32 { cruise_v = tp_min2(0.001, std.f64.sqrt(m.max_cruise_v2)) }
+                let cruise_t = m.move_d / cruise_v
+                if !(cruise_t <= TP_F32_MAX) {
+                    ok = false
+                } else {
+                    if commit_seq == dwell_seq {
+                        let dwell = p.dwell_val
+                        dwell_seq = 0xffff_ffff_ffff_ffffu64
+                        p.dwell_val = 0.0
+                        if !(dwell > 0.0) { dwell = 0.0 } else if dwell > TP_DWELL_SECONDS_MAX { dwell = TP_DWELL_SECONDS_MAX }
+                        start_time = start_time + dwell
+                    }
+                    dt = cruise_t.to_f32().to_f64()
+                }
+            } else {
+                let half_inv_accel = if m.accel == max_accel { half_inv_max_accel } else { 0.5 / m.accel }
+                let accel_d = if start_v2 != cruise_v2 { (cruise_v2 - start_v2) * half_inv_accel } else { 0.0 }
+                let decel_d = if cruise_v2 != end_v2 { (cruise_v2 - end_v2) * half_inv_accel } else { 0.0 }
+                let cruise_d = m.move_d - accel_d - decel_d
+                let start_v = if start_v2 == cruise_v2 { cruise_v } else if start_v2 == prev_end_v2 { prev_end_v } else if start_v2 == cv_cache_v2 { cv_cache_v } else { std.f64.sqrt(start_v2) }
+                let end_v = if end_v2 == cruise_v2 { cruise_v } else if end_v2 == cv_cache_v2 { cv_cache_v } else { std.f64.sqrt(end_v2) }
+                prev_end_v2 = end_v2
+                prev_end_v = end_v
+                if cruise_v.to_f32() == 0.0f32 { cruise_v = tp_min2(0.001, std.f64.sqrt(m.max_cruise_v2)) }
+                let accel_t = if accel_d != 0.0 && start_v + cruise_v > 0.0 { accel_d / ((start_v + cruise_v) * 0.5) } else { 0.0 }
+                let cruise_t = if cruise_d != 0.0 { cruise_d / cruise_v } else { 0.0 }
+                let decel_t = if decel_d != 0.0 && end_v + cruise_v > 0.0 { decel_d / ((end_v + cruise_v) * 0.5) } else { 0.0 }
+                if !(accel_t <= TP_F32_MAX && std.f64.abs(cruise_t) <= TP_F32_MAX && decel_t <= TP_F32_MAX) {
+                    ok = false
+                } else {
+                    if commit_seq == dwell_seq {
+                        let dwell = p.dwell_val
+                        dwell_seq = 0xffff_ffff_ffff_ffffu64
+                        p.dwell_val = 0.0
+                        if !(dwell > 0.0) { dwell = 0.0 } else if dwell > TP_DWELL_SECONDS_MAX { dwell = TP_DWELL_SECONDS_MAX }
+                        start_time = start_time + dwell
+                    }
+                    let at32 = accel_t.to_f32()
+                    let ct32 = tp_max2(cruise_t, 0.0).to_f32()
+                    let dt32 = decel_t.to_f32()
+                    dt = at32.to_f64() + ct32.to_f64() + dt32.to_f64()
+                }
+            }
+            if ok {
+                let end_time = start_time + dt
+                if std.f64.abs(end_time) <= TP_F64_MAX {
+                    if dt_log_on && m.offset != 0i64 { p.dt_log.push(dt) }
+                    cursor_time = end_time
+                    count = count + 1u64
+                }
+            }
+            commit_seq = commit_seq + 1u64
+            prev_cruise_v2 = cruise_v2
+        }
+        p.cursor_time = cursor_time
+        p.count = count
+        p.commit_seq = commit_seq
+        p.dwell_seq = dwell_seq
+    } else {
+        for k in 0u64..flush_count {
+            let j = jns_ro[k]
+            let cruise_v2 = if j.cruise_v2 >= 0.0 { j.cruise_v2 } else { tp_min2(prev_cruise_v2, j.start_v2) }
+            let next_s_v2 = if k < q_len_m1 { jns_ro[k + 1u64].start_v2 } else { 0.0 }
+            let m = q_ro[k]
+            tp_commit(mut p, m, head + k, tp_min2(j.start_v2, cruise_v2), cruise_v2, tp_min2(next_s_v2, cruise_v2))
+            p.commit_seq = p.commit_seq + 1u64
+            prev_cruise_v2 = cruise_v2
+        }
+    }
+    let new_head = head + flush_count
+    if new_head >= q_total {
+        p.queue.clear()
+        if has_cold { p.queue_cold.clear() }
+        p.queue_head = 0u64
+    } else if new_head >= 1024u64 && new_head * 4u64 >= q_total {
+        let rem = q_total - new_head
+        for k in 0u64..rem {
+            p.queue[k] = p.queue[new_head + k]
+        }
+        p.queue.truncate(rem)
+        if has_cold {
+            for k in 0u64..rem {
+                p.queue_cold[k] = p.queue_cold[new_head + k]
+            }
+            p.queue_cold.truncate(rem)
+        }
+        p.queue_head = 0u64
+    } else {
+        p.queue_head = new_head
+    }
+}
+
+@inline
+fn tp_submit_move(mut p: TpPath, t0: f64, t1: f64, t2: f64, t3: f64, speed: f64, offset: i64) -> bool {
+    if !(std.f64.abs(t0) <= TP_F32_MAX && std.f64.abs(t1) <= TP_F32_MAX &&
+         std.f64.abs(t2) <= TP_F32_MAX && std.f64.abs(t3) <= TP_F32_MAX) { return false }
+    if !(speed > 0.0 && speed <= TP_F64_MAX) { return false }
+    let max_v = p.limits.max_velocity
+    let max_a = p.limits.max_accel
+    if !(max_v > 0.0 && max_v <= TP_F32_MAX && max_a > 0.0 && max_a <= TP_F32_MAX) { return false }
+    let q_len = p.queue.len() - p.queue_head
+    if q_len >= TP_QUEUE_MOVES_MAX { return false }
+
+    let d0 = t0 - p.cmd0
+    let d1 = t1 - p.cmd1
+    let d2 = t2 - p.cmd2
+    let d3 = t3 - p.cmd3
+    let move_d = std.f64.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+    let accel = max_a
+    let velocity = tp_min2(speed, max_v)
+    let kinematic = true
+    if move_d < 1e-9 {
+        d0 = 0.0; d1 = 0.0; d2 = 0.0
+        move_d = std.f64.abs(d3)
+        if move_d == 0.0 { return false }
+        accel = TP_UNLIMITED_ACCEL
+        velocity = speed
+        kinematic = false
+    }
+    if !(move_d <= TP_F32_MAX) { return false }
+    let has_cold = p.record_moves || p.record_deposits
+    let sx = if has_cold || !kinematic { p.cmd0 } else { 0.0 }
+    let sy = if has_cold || !kinematic { p.cmd1 } else { 0.0 }
+    let sz = if has_cold || !kinematic { p.cmd2 } else { 0.0 }
+    let inv = 1.0 / move_d
+    let rx = d0 * inv; let ry = d1 * inv; let rz = d2 * inv
+    let e_r = d3 * inv
+    let initial_cv2 = velocity * velocity
+    let jd = p.junction_deviation
+    let min_move_t = move_d / velocity
+    let m = TpPending {
+        max_start_v2: 0.0, max_cruise_v2: initial_cv2,
+        delta_v2: 2.0 * move_d * accel,
+        max_mcr_start_v2: 0.0, mcr_delta_v2: 2.0 * move_d * p.mcr_pseudo_accel,
+        move_d: move_d, accel: accel,
+        offset: offset,
+    }
+    if d2 != 0.0 {
+        let z_ratio = m.move_d / std.f64.abs(d2)
+        min_move_t = tp_limit_speed(mut m, min_move_t, p.limits.max_z_velocity * z_ratio, p.limits.max_z_accel * z_ratio)
+    }
+    if d3 != 0.0 && ((d0 == 0.0 && d1 == 0.0) || e_r < 0.0) {
+        let inv_r = 1.0 / std.f64.abs(e_r)
+        min_move_t = tp_limit_speed(mut m, min_move_t, p.limits.max_extrude_only_velocity * inv_r, p.limits.max_extrude_only_accel * inv_r)
+    }
+    if !(min_move_t >= 0.0 && min_move_t <= TP_F32_MAX && m.accel > 0.0 && m.accel <= TP_F32_MAX) {
+        return false
+    }
+    let cruise_v = if m.max_cruise_v2 == initial_cv2 && velocity >= 1e-100 && velocity <= 1e100 {
+        velocity
+    } else {
+        std.f64.sqrt(m.max_cruise_v2)
+    }
+    if !(cruise_v.to_f32() > 0.0f32 && cruise_v <= TP_F32_MAX * m.accel &&
+         (cruise_v == velocity || m.move_d <= TP_F32_MAX * cruise_v)) {
+        return false
+    }
+    let pend_barrier = p.next_barrier
+    let pend_dwell = p.next_dwell
+    if pend_barrier || pend_dwell != 0.0 {
+        p.next_barrier = false
+        p.next_dwell = 0.0
+    }
+    p.cmd0 = if kinematic { t0 } else { sx }
+    p.cmd1 = if kinematic { t1 } else { sy }
+    p.cmd2 = if kinematic { t2 } else { sz }
+    p.cmd3 = t3
+    let prev_len = p.queue.len()
+    if prev_len > p.queue_head {
+        tp_calc_junction(p, mut m, p.prev, p.queue[prev_len - 1u64], rx, ry, rz, e_r, jd, kinematic)
+    }
+    let min_mt = min_move_t
+    p.queue.push(m)
+    if kinematic {
+        p.prev = TpPrev {
+            rx: rx, ry: ry, rz: rz,
+            e_r: e_r,
+            junction_deviation: jd,
+            kinematic: true,
+        }
+    } else {
+        p.prev.kinematic = false
+    }
+    if has_cold {
+        let width: f32 = 0.0f32
+        let height: f32 = 0.0f32
+        let tone: u8 = p.tone
+        if p.record_deposits && kinematic && e_r > 0.0 && (d0 != 0.0 || d1 != 0.0) {
+            let shp = tp_bead_shape(mut p, e_r, t2)
+            width = shp.0
+            height = shp.1
+            tone = shp.2
+        }
+        p.queue_cold.push(TpPendingCold {
+            sx: sx, sy: sy, sz: sz,
+            rx: rx, ry: ry, rz: rz,
+            width: width, height: height,
+            tone: tone, barrier: pend_barrier,
+        })
+    }
+    if pend_dwell != 0.0 {
+        p.dwell_seq = p.enq_seq
+        p.dwell_val = pend_dwell
+    }
+    p.enq_seq = p.enq_seq + 1u64
+    if prev_len == p.queue_head { return true }
+    p.junction_flush = p.junction_flush - min_mt
+    if p.junction_flush <= 0.0 { tp_flush(mut p, true) }
+    if p.queue.len() - p.queue_head >= TP_QUEUE_MOVES_MAX { tp_flush(mut p, false) }
+    true
+}
+
+// Monomorphic planar extruding move fast path for `run_wi_tp_stream_par` contour runs:
+// caller guarantees `z == p.cmd2`, `dlen > 1e-6` is the exact precomputed
+// `sqrt((x - cmd0)^2 + (y - cmd1)^2)`, `e_inc > 0`, `!record_moves && !record_deposits`,
+// and `!next_barrier && next_dwell == 0.0`. Bit-exact (0-ULP) with `tp_direct_submit`.
+@inline
+pub fn tp_submit_move_planar_d(
+    mut p: TpPath,
+    x: f64, y: f64, z: f64,
+    e_inc: f64, dlen: f64,
+    speed: f64, offset: i64,
+) -> bool {
+    let t3 = p.last3 + e_inc
+    p.last0 = x; p.last1 = y; p.last2 = z; p.last3 = t3
+    if !(std.f64.abs(x) <= TP_F32_MAX && std.f64.abs(y) <= TP_F32_MAX &&
+         std.f64.abs(z) <= TP_F32_MAX && std.f64.abs(t3) <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    if !(speed > 0.0 && speed <= TP_F64_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let max_v = p.limits.max_velocity
+    let max_a = p.limits.max_accel
+    if !(max_v > 0.0 && max_v <= TP_F32_MAX && max_a > 0.0 && max_a <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let q_len = p.queue.len() - p.queue_head
+    if q_len >= TP_QUEUE_MOVES_MAX || !(dlen <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let d0 = x - p.cmd0
+    let d1 = y - p.cmd1
+    let d3 = t3 - p.cmd3
+    let velocity = tp_min2(speed, max_v)
+    let inv = 1.0 / dlen
+    let rx = d0 * inv; let ry = d1 * inv
+    let e_r = d3 * inv
+    let initial_cv2 = velocity * velocity
+    let jd = p.junction_deviation
+    let min_move_t = dlen / velocity
+    let m = TpPending {
+        max_start_v2: 0.0, max_cruise_v2: initial_cv2,
+        delta_v2: 2.0 * dlen * max_a,
+        max_mcr_start_v2: 0.0, mcr_delta_v2: 2.0 * dlen * p.mcr_pseudo_accel,
+        move_d: dlen, accel: max_a,
+        offset: offset,
+    }
+    if d3 < 0.0 {
+        let inv_r = 1.0 / std.f64.abs(e_r)
+        min_move_t = tp_limit_speed(mut m, min_move_t, p.limits.max_extrude_only_velocity * inv_r, p.limits.max_extrude_only_accel * inv_r)
+    }
+    if !(min_move_t >= 0.0 && min_move_t <= TP_F32_MAX && m.accel > 0.0 && m.accel <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let cruise_v = if m.max_cruise_v2 == initial_cv2 && velocity >= 1e-100 && velocity <= 1e100 {
+        velocity
+    } else {
+        std.f64.sqrt(m.max_cruise_v2)
+    }
+    if !(cruise_v.to_f32() > 0.0f32 && cruise_v <= TP_F32_MAX * m.accel &&
+         (cruise_v == velocity || dlen <= TP_F32_MAX * cruise_v)) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    p.cmd0 = x; p.cmd1 = y; p.cmd2 = z; p.cmd3 = t3
+    let prev_len = p.queue.len()
+    if prev_len > p.queue_head {
+        tp_calc_junction(p, mut m, p.prev, p.queue[prev_len - 1u64], rx, ry, 0.0, e_r, jd, true)
+    }
+    let min_mt = min_move_t
+    p.queue.push(m)
+    p.prev = TpPrev {
+        rx: rx, ry: ry, rz: 0.0,
+        e_r: e_r,
+        junction_deviation: jd,
+        kinematic: true,
+    }
+    p.enq_seq = p.enq_seq + 1u64
+    if prev_len == p.queue_head { return true }
+    p.junction_flush = p.junction_flush - min_mt
+    if p.junction_flush <= 0.0 { tp_flush(mut p, true) }
+    if p.queue.len() - p.queue_head >= TP_QUEUE_MOVES_MAX { tp_flush(mut p, false) }
+    true
+}
+
+// Planar fast path with run-invariant checks hoisted to the caller (once per
+// contour run): `velocity == min(speed, max_v)`,
+// `velocity >= 1e-100 && velocity <= 1e100`,
+// `max_v > 0 && max_v <= TP_F32_MAX`, `max_a > 0 && max_a <= TP_F32_MAX`,
+// `abs(z) <= TP_F32_MAX`,
+// `velocity.to_f32() > 0.0f32 && velocity <= TP_F32_MAX * max_a`,
+// `z == p.cmd2`, `dlen > 1e-6`, `e_inc >= 0.0`,
+// `!record_moves && !record_deposits`, `!next_barrier && next_dwell == 0.0`.
+// Throws away nothing else: per-move checks, the `TpPending` construction,
+// the queue push / `prev` update, and the flush logic are identical to
+// `tp_submit_move_planar_d`, and the inlined 2D junction preserves the exact
+// IEEE-754 operation order of `tp_calc_junction` with `rz == 0.0`
+// (`0.0 * prev.rz` is `+0.0`, a no-op in the dot product; see below).
+// Bit-exact (0-ULP) with `tp_submit_move_planar_d`; that fn stays as fallback.
+// `@inline(always)`: this is the per-move entry point called once per G1 move
+// from the parse loop, and it was still an out-of-line call in the profile
+// (#2, 931 samples) with `@inline` alone — the callee prologue/epilogue plus
+// the `mut p: TpPath` argument copy dominated the hot path.
+@inline(always)
+pub fn tp_submit_move_planar_fast(
+    mut p: TpPath,
+    x: f64, y: f64, z: f64,
+    e_inc: f64, dlen: f64,
+    velocity: f64, offset: i64,
+) -> bool {
+    let t3 = p.last3 + e_inc
+    p.last0 = x; p.last1 = y; p.last2 = z; p.last3 = t3
+    if !(std.f64.abs(x) <= TP_F32_MAX && std.f64.abs(y) <= TP_F32_MAX &&
+         std.f64.abs(t3) <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let q_len = p.queue.len() - p.queue_head
+    if q_len >= TP_QUEUE_MOVES_MAX || !(dlen <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    let d0 = x - p.cmd0
+    let d1 = y - p.cmd1
+    let d3 = t3 - p.cmd3
+    let max_a = p.limits.max_accel
+    let inv = 1.0 / dlen
+    let rx = d0 * inv; let ry = d1 * inv
+    let e_r = d3 * inv
+    // Pinned register-resident `velocity * velocity`: this is the value stored
+    // into `m.max_cruise_v2` below, and this path has no `tp_limit_speed` that
+    // could change the field afterwards. Reading the local in the junction
+    // math keeps the exact bits while avoiding a store-forwarding reload from
+    // the queued struct (`max_a` is the same deal for `m.accel`).
+    let max_cruise_v2 = velocity * velocity
+    let jd = p.junction_deviation
+    // NOTE: unlike the W101-2 guard-only sites, `min_move_t` here cannot be
+    // folded into `dlen <= velocity * TP_F32_MAX`: the very same quotient is
+    // consumed by `p.junction_flush - min_mt` further down, so the `fdiv` has
+    // to stay (folding the guard would save zero divisions and lose 0-ULP).
+    let min_move_t = dlen / velocity
+    // Explicit shared `2.0 * dlen`: `2.0` is an exact power of two, so
+    // `two_dlen * max_a` is bit-identical to `2.0 * dlen * max_a` (same
+    // left-associative tree) without relying on CSE to fold the duplicate
+    // multiply. Do NOT rewrite as `dlen * (2.0 * max_a)`: that adds a second
+    // multiply (`2.0 * max_a`, `2.0 * mcr_pseudo_accel`) and is a pessimization.
+    let two_dlen = 2.0 * dlen
+    let m = TpPending {
+        max_start_v2: 0.0, max_cruise_v2: max_cruise_v2,
+        delta_v2: two_dlen * max_a,
+        max_mcr_start_v2: 0.0, mcr_delta_v2: two_dlen * p.mcr_pseudo_accel,
+        move_d: dlen, accel: max_a,
+        offset: offset,
+    }
+    if !(min_move_t >= 0.0 && min_move_t <= TP_F32_MAX) {
+        p.last0 = p.cmd0; p.last1 = p.cmd1; p.last2 = p.cmd2; p.last3 = p.cmd3
+        return false
+    }
+    p.cmd0 = x; p.cmd1 = y; p.cmd2 = z; p.cmd3 = t3
+    // `prev_len > p.queue_head` is exactly `q_len != 0` (head is always a valid
+    // offset into the queue), so the redundant `p.queue.len()` reload and the
+    // `prev_len == p.queue_head` compare below are folded into `q_len`.
+    if q_len != 0u64 {
+        if p.prev.kinematic {
+            let prev = p.prev
+            let prev_hot = p.queue[p.queue_head + q_len - 1u64]
+            let extruder_v2 = max_cruise_v2
+            let diff_r = e_r - prev.e_r
+            if diff_r != 0.0 {
+                let v = p.limits.instantaneous_corner_velocity / std.f64.abs(diff_r)
+                extruder_v2 = v * v
+            }
+            let max_start_v2 = tp_min2(
+                tp_min2(max_cruise_v2, prev_hot.max_cruise_v2),
+                tp_min2(TP_UNLIMITED_V2, tp_min2(prev_hot.max_start_v2 + prev_hot.delta_v2, extruder_v2)),
+            )
+            let cos_theta = -(rx * prev.rx + ry * prev.ry)
+            let sin_theta_d2 = std.f64.sqrt(tp_max2(0.5 * (1.0 - cos_theta), 0.0))
+            let cos_theta_d2 = std.f64.sqrt(tp_max2(0.5 * (1.0 + cos_theta), 0.0))
+            let one_minus_sin = 1.0 - sin_theta_d2
+            if one_minus_sin > 0.0 && cos_theta_d2 > 0.0 {
+                let r_jd = sin_theta_d2 / one_minus_sin
+                let move_jd_v2 = r_jd * jd * max_a
+                let pmove_jd_v2 = if max_a == prev_hot.accel && jd == prev.junction_deviation {
+                    move_jd_v2
+                } else {
+                    r_jd * prev.junction_deviation * prev_hot.accel
+                }
+                let quarter_tan = 0.25 * sin_theta_d2 / cos_theta_d2
+                max_start_v2 = tp_min2(max_start_v2, tp_min2(move_jd_v2, pmove_jd_v2))
+                max_start_v2 = tp_min2(max_start_v2, tp_min2(m.delta_v2, prev_hot.delta_v2) * quarter_tan)
+            }
+            m.max_start_v2 = max_start_v2
+            m.max_mcr_start_v2 = tp_min2(max_start_v2, prev_hot.max_mcr_start_v2 + prev_hot.mcr_delta_v2)
+        }
+    }
+    let min_mt = min_move_t
+    p.queue.push(m)
+    p.prev = TpPrev {
+        rx: rx, ry: ry, rz: 0.0,
+        e_r: e_r,
+        junction_deviation: jd,
+        kinematic: true,
+    }
+    p.enq_seq = p.enq_seq + 1u64
+    if q_len == 0u64 { return true }
+    p.junction_flush = p.junction_flush - min_mt
+    if p.junction_flush <= 0.0 { tp_flush(mut p, true) }
+    if p.queue.len() - p.queue_head >= TP_QUEUE_MOVES_MAX { tp_flush(mut p, false) }
+    true
+}
+
+fn tp_feature_comment(mut p: TpPath, data: [u8], lo0: u64, hi0: u64) {
+    let lo = lo0; let hi = hi0
+    while lo < hi && tp_is_space(data[lo]) { lo = lo + 1u64 }
+    while hi > lo && tp_is_space(data[hi - 1u64]) { hi = hi - 1u64 }
+    if hi - lo < 5u64 { return }
+    if !(data[lo] == 84u8 && data[lo + 1u64] == 89u8 && data[lo + 2u64] == 80u8 && data[lo + 3u64] == 69u8 && data[lo + 4u64] == 58u8) {
+        return
+    }
+    let nl = lo + 5u64
+    if tp_contains_ci(data, nl, hi, "support") { p.tone = 120u8 }
+    else if tp_contains_ci(data, nl, hi, "outer") || tp_contains_ci(data, nl, hi, "external") { p.tone = 235u8 }
+    else if tp_contains_ci(data, nl, hi, "top") || tp_contains_ci(data, nl, hi, "ironing") { p.tone = 225u8 }
+    else if tp_contains_ci(data, nl, hi, "wall") || tp_contains_ci(data, nl, hi, "perimeter") { p.tone = 205u8 }
+    else if tp_contains_ci(data, nl, hi, "bridge") || tp_contains_ci(data, nl, hi, "overhang") { p.tone = 190u8 }
+    else if tp_contains_ci(data, nl, hi, "infill") || tp_contains_ci(data, nl, hi, "fill") || tp_contains_ci(data, nl, hi, "skin") { p.tone = 165u8 }
+    else if tp_contains_ci(data, nl, hi, "skirt") || tp_contains_ci(data, nl, hi, "brim") { p.tone = 180u8 }
+    else { p.tone = TP_TONE_DEFAULT }
+}
+
+@inline(always)
+fn tp_set_feed(mut p: TpPath, feed_mm_min: f64) {
+    let speed = feed_mm_min * p.speed_factor
+    if speed > 0.0 && speed <= TP_F64_MAX { p.speed = speed }
+}
+
+fn tp_add_dwell(mut p: TpPath, seconds: f64) {
+    if !(seconds > 0.0) || std.f64.is_infinite(seconds) { return }
+    p.next_dwell = tp_min2(p.next_dwell + seconds, TP_DWELL_SECONDS_MAX)
+}
+
+fn tp_is_barrier(data: [u8], lo: u64, hi: u64) -> bool {
+    tp_eq_str(data, lo, hi, "G28") || tp_eq_str(data, lo, hi, "M109") ||
+    tp_eq_str(data, lo, hi, "M190") || tp_eq_str(data, lo, hi, "M191") ||
+    tp_eq_str(data, lo, hi, "M400") || tp_eq_str(data, lo, hi, "M600") ||
+    tp_eq_str(data, lo, hi, "M0") || tp_eq_str(data, lo, hi, "M1") ||
+    tp_eq_str(data, lo, hi, "TEMPERATURE_WAIT") || tp_eq_str(data, lo, hi, "PAUSE") ||
+    tp_eq_str(data, lo, hi, "PRINT_START") || tp_eq_str(data, lo, hi, "START_PRINT") ||
+    tp_eq_str(data, lo, hi, "PRINT_END") || tp_eq_str(data, lo, hi, "END_PRINT") ||
+    tp_eq_str(data, lo, hi, "BED_MESH_CALIBRATE") || tp_eq_str(data, lo, hi, "QUAD_GANTRY_LEVEL") ||
+    tp_eq_str(data, lo, hi, "Z_TILT_ADJUST") || tp_eq_str(data, lo, hi, "PROBE") ||
+    tp_eq_str(data, lo, hi, "PROBE_CALIBRATE")
+}
+
+fn tp_extended_param(data: [u8], lo: u64, hi: u64, key: [u8]) -> (f64, bool) {
+    let i = lo
+    while i < hi {
+        while i < hi && tp_is_space(data[i]) { i = i + 1u64 }
+        let ws = i
+        while i < hi && !tp_is_space(data[i]) { i = i + 1u64 }
+        let we = i
+        let eq = ws
+        while eq < we && data[eq] != 61u8 { eq = eq + 1u64 }
+        if eq > ws && eq < we && tp_eq_str(data, ws, eq, key) {
+            return tp_parse_f64(data, eq + 1u64, we)
+        }
+    }
+    (0.0, false)
+}
+
+fn tp_run_g1_fast(mut p: TpPath, data: [u8], r_lo: u64, r_hi: u64, offset: i64) {
+    if r_hi > data.len() { return }
+    let prev0 = p.last0; let prev1 = p.last1; let prev2 = p.last2; let prev3 = p.last3
+    let abs_m = p.absolute; let abs_e = p.absolute_e
+    let ef = p.extrude_factor
+    let i = r_lo
+    let have_f = false; let feed = 0.0
+    while i < r_hi {
+        let c = data[i]
+        if !tp_is_upper(c) { i = i + 1u64; continue }
+        let j = i + 1u64
+        while j < r_hi && !tp_is_upper(data[j]) { j = j + 1u64 }
+        if c == 88u8 {
+            let pr = tp_parse_f64(data, i + 1u64, j)
+            if pr.1 { p.last0 = if abs_m { pr.0 + p.base0 } else { p.last0 + pr.0 } }
+        } else if c == 89u8 {
+            let pr = tp_parse_f64(data, i + 1u64, j)
+            if pr.1 { p.last1 = if abs_m { pr.0 + p.base1 } else { p.last1 + pr.0 } }
+        } else if c == 90u8 {
+            let pr = tp_parse_f64(data, i + 1u64, j)
+            if pr.1 { p.last2 = if abs_m { pr.0 + p.base2 } else { p.last2 + pr.0 } }
+        } else if c == 69u8 {
+            let pr = tp_parse_f64(data, i + 1u64, j)
+            if pr.1 {
+                let ev = pr.0 * ef
+                p.last3 = if abs_e { ev + p.base3 } else { p.last3 + ev }
+            }
+        } else if c == 70u8 {
+            let pr = tp_parse_f64(data, i + 1u64, j)
+            if pr.1 { have_f = true; feed = pr.0 }
+        }
+        i = j
+    }
+    if have_f { tp_set_feed(mut p, feed) }
+    if !tp_submit_move(mut p, p.last0, p.last1, p.last2, p.last3, p.speed, offset) {
+        p.last0 = prev0; p.last1 = prev1; p.last2 = prev2; p.last3 = prev3
+    }
+}
+
+fn tp_run_line(mut p: TpPath, n0: u64, offset: i64) {
+    let end_i = n0
+    let semi = end_i
+    for k in 0u64..end_i {
+        if p.line[k] == 59u8 { semi = k; break }
+    }
+    if semi < end_i {
+        tp_feature_comment(mut p, p.line, semi + 1u64, end_i)
+        end_i = semi
+    }
+    for k in 0u64..end_i {
+        if p.line[k] == 42u8 { end_i = k; break }
+    }
+    let lo: u64 = 0u64
+    let hi = end_i
+    while lo < hi && tp_is_space(p.line[lo]) { lo = lo + 1u64 }
+    while hi > lo && tp_is_space(p.line[hi - 1u64]) { hi = hi - 1u64 }
+    if lo >= hi { return }
+    for k in lo..hi {
+        p.line[k] = tp_to_upper(p.line[k])
+    }
+    if p.line[lo] == 78u8 && lo + 1u64 < hi && tp_is_digit(p.line[lo + 1u64]) {
+        let e = lo + 2u64
+        while e < hi && tp_is_digit(p.line[e]) { e = e + 1u64 }
+        lo = e
+        while lo < hi && tp_is_space(p.line[lo]) { lo = lo + 1u64 }
+        if lo >= hi { return }
+    }
+    let cmd_lo = lo
+    let cmd_hi = hi
+    let rest_lo = hi
+    if tp_is_upper(p.line[lo]) && lo + 1u64 < hi && tp_is_digit(p.line[lo + 1u64]) {
+        let e = lo + 1u64
+        while e < hi && (tp_is_digit(p.line[e]) || p.line[e] == 46u8) { e = e + 1u64 }
+        cmd_hi = e
+        rest_lo = e
+    } else {
+        let sp = lo
+        while sp < hi && !tp_is_space(p.line[sp]) { sp = sp + 1u64 }
+        if sp < hi {
+            cmd_hi = sp
+            rest_lo = sp + 1u64
+        }
+    }
+    let cl = cmd_hi - cmd_lo
+    if cl == 2u64 && p.line[cmd_lo] == 71u8 && (p.line[cmd_lo + 1u64] == 49u8 || p.line[cmd_lo + 1u64] == 48u8) {
+        tp_run_g1_fast(mut p, p.line, rest_lo, hi, offset)
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "G90") { p.absolute = true; return }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "G91") { p.absolute = false; return }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "M82") { p.absolute_e = true; return }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "M83") { p.absolute_e = false; return }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "G4") {
+        let pv = tp_extended_param(p.line, rest_lo, hi, "P")
+        let _ = pv
+        let delay = 0.0
+        let i = rest_lo
+        while i < hi {
+            if p.line[i] == 80u8 {
+                let j = i + 1u64
+                while j < hi && !tp_is_upper(p.line[j]) { j = j + 1u64 }
+                let pr = tp_parse_f64(p.line, i + 1u64, j)
+                if pr.1 { delay = pr.0 }
+                break
+            }
+            i = i + 1u64
+        }
+        tp_flush(mut p, false)
+        tp_add_dwell(mut p, delay / 1000.0)
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "G92") {
+        let any_set = false
+        let i = rest_lo
+        while i < hi {
+            let c = p.line[i]
+            if !tp_is_upper(c) { i = i + 1u64; continue }
+            let j = i + 1u64
+            while j < hi && !tp_is_upper(p.line[j]) { j = j + 1u64 }
+            let pr = tp_parse_f64(p.line, i + 1u64, j)
+            if pr.1 {
+                if c == 88u8 { p.base0 = p.last0 - pr.0; any_set = true }
+                else if c == 89u8 { p.base1 = p.last1 - pr.0; any_set = true }
+                else if c == 90u8 { p.base2 = p.last2 - pr.0; any_set = true }
+                else if c == 69u8 { p.base3 = p.last3 - pr.0 * p.extrude_factor; any_set = true }
+            }
+            i = j
+        }
+        if !any_set { p.base0 = p.last0; p.base1 = p.last1; p.base2 = p.last2; p.base3 = p.last3 }
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "M220") {
+        let val = 100.0
+        let i = rest_lo
+        while i < hi {
+            if p.line[i] == 83u8 {
+                let j = i + 1u64
+                while j < hi && !tp_is_upper(p.line[j]) { j = j + 1u64 }
+                let pr = tp_parse_f64(p.line, i + 1u64, j)
+                if pr.1 { val = pr.0 }
+                break
+            }
+            i = i + 1u64
+        }
+        let factor = val / 6000.0
+        let speed = p.speed / p.speed_factor * factor
+        if speed > 0.0 && speed <= TP_F64_MAX { p.speed = speed; p.speed_factor = factor }
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "M221") {
+        let val = 100.0
+        let i = rest_lo
+        while i < hi {
+            if p.line[i] == 83u8 {
+                let j = i + 1u64
+                while j < hi && !tp_is_upper(p.line[j]) { j = j + 1u64 }
+                let pr = tp_parse_f64(p.line, i + 1u64, j)
+                if pr.1 { val = pr.0 }
+                break
+            }
+            i = i + 1u64
+        }
+        let factor = val / 100.0
+        if factor > 0.0 {
+            let ev = (p.last3 - p.base3) / p.extrude_factor
+            p.base3 = p.last3 - ev * factor
+            p.extrude_factor = factor
+        }
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "M204") {
+        let has_s = false; let sv = 0.0
+        let has_p = false; let pv = 0.0
+        let has_t = false; let tv = 0.0
+        let i = rest_lo
+        while i < hi {
+            let c = p.line[i]
+            if !tp_is_upper(c) { i = i + 1u64; continue }
+            let j = i + 1u64
+            while j < hi && !tp_is_upper(p.line[j]) { j = j + 1u64 }
+            let pr = tp_parse_f64(p.line, i + 1u64, j)
+            if pr.1 {
+                if c == 83u8 { has_s = true; sv = pr.0 }
+                else if c == 80u8 { has_p = true; pv = pr.0 }
+                else if c == 84u8 { has_t = true; tv = pr.0 }
+            }
+            i = j
+        }
+        let accel = if has_s { sv } else if has_p && has_t { tp_min2(pv, tv) } else { 0.0 }
+        if accel > 0.0 { p.limits.max_accel = accel; tp_limits_changed(mut p) }
+        return
+    }
+    if tp_eq_str(p.line, cmd_lo, cmd_hi, "SET_VELOCITY_LIMIT") {
+        let rv = tp_extended_param(p.line, rest_lo, hi, "VELOCITY")
+        if rv.1 && rv.0 > 0.0 { p.limits.max_velocity = rv.0 }
+        let ra = tp_extended_param(p.line, rest_lo, hi, "ACCEL")
+        if ra.1 && ra.0 > 0.0 { p.limits.max_accel = ra.0 }
+        let rs = tp_extended_param(p.line, rest_lo, hi, "SQUARE_CORNER_VELOCITY")
+        if rs.1 && rs.0 >= 0.0 { p.limits.square_corner_velocity = rs.0 }
+        let rm = tp_extended_param(p.line, rest_lo, hi, "MINIMUM_CRUISE_RATIO")
+        if rm.1 && rm.0 >= 0.0 && rm.0 < 1.0 { p.limits.minimum_cruise_ratio = rm.0 }
+        tp_limits_changed(mut p)
+        return
+    }
+    if tp_is_barrier(p.line, cmd_lo, cmd_hi) {
+        tp_flush(mut p, false)
+        p.next_barrier = true
+    }
+}
+
+// Single-pass zero-copy scanner for clean uppercase `G0 ...` / `G1 ...` lines.
+// Returns (handled, end_pos_at_newline). Touches every byte exactly ONCE.
+fn tp_try_feed_g1_single_pass(mut p: TpPath, data: [u8], pos: u64, n: u64) -> (bool, u64) {
+    if pos + 4u64 > n { return (false, pos) }
+    let c0 = data[pos]; let c1 = data[pos + 1u64]; let c2 = data[pos + 2u64]
+    if !(c0 == 71u8 && (c1 == 49u8 || c1 == 48u8) && c2 == 32u8) { return (false, pos) }
+    let prev0 = p.last0; let prev1 = p.last1; let prev2 = p.last2; let prev3 = p.last3
+    let abs_m = p.absolute; let abs_e = p.absolute_e; let ef = p.extrude_factor
+    let cur0 = prev0; let cur1 = prev1; let cur2 = prev2; let cur3 = prev3
+    let have_f = false; let feed = 0.0
+    let i = pos + 3u64
+    let lim = if pos + TP_LINE_BYTES_MAX < n { pos + TP_LINE_BYTES_MAX } else { n }
+    while i < lim {
+        let ch = data[i]
+        if ch == 10u8 {
+            if have_f { tp_set_feed(mut p, feed) }
+            p.last0 = cur0; p.last1 = cur1; p.last2 = cur2; p.last3 = cur3
+            if !tp_submit_move(mut p, cur0, cur1, cur2, cur3, p.speed, p.line_offset) {
+                p.last0 = prev0; p.last1 = prev1; p.last2 = prev2; p.last3 = prev3
+            }
+            return (true, i)
+        }
+        if ch == 32u8 || ch == 13u8 || ch == 9u8 { i = i + 1u64; continue }
+        if !(ch == 88u8 || ch == 89u8 || ch == 90u8 || ch == 69u8 || ch == 70u8) {
+            return (false, pos)
+        }
+        i = i + 1u64
+        if i >= lim { return (false, pos) }
+        let neg = false
+        if data[i] == 45u8 { neg = true; i = i + 1u64 }
+        else if data[i] == 43u8 { i = i + 1u64 }
+        let digits: u64 = 0u64
+        let frac: u64 = 0u64
+        let have_d = false
+        while i < lim {
+            let d = data[i]
+            if d >= 48u8 && d <= 57u8 {
+                if digits >= 1_000_000_000_000_000_000u64 { return (false, pos) }
+                digits = digits * 10u64 + (d - 48u8).to_u64()
+                have_d = true
+                i = i + 1u64
+            } else { break }
+        }
+        if i < lim && data[i] == 46u8 {
+            i = i + 1u64
+            while i < lim {
+                let d = data[i]
+                if d >= 48u8 && d <= 57u8 {
+                    if digits >= 1_000_000_000_000_000_000u64 { return (false, pos) }
+                    digits = digits * 10u64 + (d - 48u8).to_u64()
+                    frac = frac + 1u64
+                    have_d = true
+                    i = i + 1u64
+                } else { break }
+            }
+        }
+        if !have_d { return (false, pos) }
+        // Bail to fallback on exponent or unexpected trailing byte.
+        if i < lim {
+            let nb = data[i]
+            if nb != 32u8 && nb != 10u8 && nb != 13u8 && nb != 9u8 { return (false, pos) }
+        }
+        let val = digits.to_f64()
+        if frac == 3u64 { val = val / 1000.0 }
+        else if frac == 5u64 { val = val / 100000.0 }
+        else if frac > 0u64 {
+            let f_div: f64 = 1.0
+            let fd = frac
+            while fd > 0u64 { f_div = f_div * 10.0; fd = fd - 1u64 }
+            val = val / f_div
+        }
+        if neg { val = -val }
+        if ch == 88u8 { cur0 = if abs_m { val + p.base0 } else { cur0 + val } }
+        else if ch == 89u8 { cur1 = if abs_m { val + p.base1 } else { cur1 + val } }
+        else if ch == 90u8 { cur2 = if abs_m { val + p.base2 } else { cur2 + val } }
+        else if ch == 69u8 {
+            let ev = val * ef
+            cur3 = if abs_e { ev + p.base3 } else { cur3 + ev }
+        } else { have_f = true; feed = val }
+    }
+    (false, pos)
+}
+
+// Rigid parser for the dominant `G1 X<int>.<3> Y<int>.<3> E<int>.<5>\n` shape
+// (absolute XYZ, relative E, extrude factor 1). Returns (handled, end_pos_at_newline);
+// on `false` nothing in `p` was touched and the caller falls back to
+// `tp_try_feed_g1_single_pass`. Bit-exact (0-ULP) with that scanner: same integer
+// mantissa, same single IEEE division, same `+ base` (which also maps `-0.0` to `+0.0`).
+// Bounds: each length check covers the shortest valid remainder of the line, which is
+// also enough for the bounded integer-digit scan that follows it.
+// Run-invariant preconditions are hoisted to `tp_feed` (once per outer
+// iteration): `planar_ok` covers the `tp_submit_move_planar_fast` guards
+// plus `last* == cmd*`, and `vel`/`z`/`base0`/`base1` are the invariant
+// values. They stay valid across the tight loop because
+// `tp_submit_move_planar_fast` never modifies them and preserves
+// `last* == cmd*` on both accept and reject. Returns (handled, end, keep_fast);
+// `keep_fast == false` (fallback taken) tells `tp_feed` to break the tight
+// loop so the invariants are recomputed on the next outer iteration.
+@inline(always)
+@overflow(wrap)
+fn tp_try_feed_g1_xye_fast(mut p: TpPath, data: [u8], pos: u64, n: u64, planar_ok: bool, vel: f64, z: f64, base0: f64, base1: f64) -> (bool, u64, bool) {
+    if pos + 26u64 > n { return (false, pos, false) }
+    if !(data[pos] == 71u8 && data[pos + 1u64] == 49u8 && data[pos + 2u64] == 32u8 && data[pos + 3u64] == 88u8) {
+        return (false, pos, false)
+    }
+
+    // X<int>.<3>
+    let i = pos + 4u64
+    let c = data[i]
+    let x_neg = c == 45u8
+    if x_neg { i = i + 1u64; c = data[i] }
+    let start = i
+    let digits: u64 = 0u64
+    let d = c - 48u8
+    while d <= 9u8 {
+        if i - start >= 9u64 { return (false, pos, false) }
+        digits = digits * 10u64 + d.to_u64()
+        i = i + 1u64
+        c = data[i]
+        d = c - 48u8
+    }
+    // Shortest remainder: ".000 Y0.000 E0.00000\n" (21 bytes).
+    if i == start || c != 46u8 || i + 21u64 > n { return (false, pos, false) }
+    let x0 = data[i + 1u64] - 48u8; let x1 = data[i + 2u64] - 48u8; let x2 = data[i + 3u64] - 48u8
+    if x0 > 9u8 || x1 > 9u8 || x2 > 9u8 || data[i + 4u64] != 32u8 || data[i + 5u64] != 89u8 { return (false, pos, false) }
+    let x = (digits * 1000u64 + x0.to_u64() * 100u64 + x1.to_u64() * 10u64 + x2.to_u64()).to_f64() / 1000.0
+    if x_neg { x = -x }
+    x = x + base0
+
+    // Y<int>.<3>
+    i = i + 6u64
+    c = data[i]
+    let y_neg = c == 45u8
+    if y_neg { i = i + 1u64; c = data[i] }
+    start = i
+    digits = 0u64
+    d = c - 48u8
+    while d <= 9u8 {
+        if i - start >= 9u64 { return (false, pos, false) }
+        digits = digits * 10u64 + d.to_u64()
+        i = i + 1u64
+        c = data[i]
+        d = c - 48u8
+    }
+    // Shortest remainder: ".000 E0.00000\n" (14 bytes).
+    if i == start || c != 46u8 || i + 14u64 > n { return (false, pos, false) }
+    let y0 = data[i + 1u64] - 48u8; let y1 = data[i + 2u64] - 48u8; let y2 = data[i + 3u64] - 48u8
+    if y0 > 9u8 || y1 > 9u8 || y2 > 9u8 || data[i + 4u64] != 32u8 || data[i + 5u64] != 69u8 { return (false, pos, false) }
+    let y = (digits * 1000u64 + y0.to_u64() * 100u64 + y1.to_u64() * 10u64 + y2.to_u64()).to_f64() / 1000.0
+    if y_neg { y = -y }
+    y = y + base1
+
+    // E<int>.<5>, unsigned
+    i = i + 6u64
+    c = data[i]
+    start = i
+    digits = 0u64
+    d = c - 48u8
+    while d <= 9u8 {
+        if i - start >= 6u64 { return (false, pos, false) }
+        digits = digits * 10u64 + d.to_u64()
+        i = i + 1u64
+        c = data[i]
+        d = c - 48u8
+    }
+    // Remainder: ".00000\n" (7 bytes).
+    if i == start || c != 46u8 || i + 7u64 > n { return (false, pos, false) }
+    let e0 = data[i + 1u64] - 48u8; let e1 = data[i + 2u64] - 48u8; let e2 = data[i + 3u64] - 48u8
+    let e3 = data[i + 4u64] - 48u8; let e4 = data[i + 5u64] - 48u8
+    if e0 > 9u8 || e1 > 9u8 || e2 > 9u8 || e3 > 9u8 || e4 > 9u8 || data[i + 6u64] != 10u8 { return (false, pos, false) }
+    let e = (digits * 100000u64 + e0.to_u64() * 10000u64 + e1.to_u64() * 1000u64 +
+             e2.to_u64() * 100u64 + e3.to_u64() * 10u64 + e4.to_u64()).to_f64() / 100000.0
+    let end = i + 6u64
+
+    // Fast path: every precondition except `dlen > 1e-6` (`e >= 0.0` holds by
+    // construction) is covered by the hoisted `planar_ok`. A rejected move
+    // restores `last* = cmd*` itself, i.e. the values on entry, so `planar_ok`,
+    // `z`, `base0`/`base1` remain valid for the next tight-loop iteration.
+    if planar_ok {
+        let dx = x - p.cmd0
+        let dy = y - p.cmd1
+        let dlen = std.f64.sqrt(dx * dx + dy * dy)
+        if dlen > 1e-6 {
+            tp_submit_move_planar_fast(mut p, x, y, z, e, dlen, vel, p.line_offset)
+            return (true, end, true)
+        }
+    }
+
+    // Fallback (`!planar_ok` or `dlen <= 1e-6`): `z` is still `p.last2` here
+    // (nothing above mutated `p` on this path). Signal `keep_fast == false`
+    // so the caller recomputes the hoisted invariants before the next line.
+    let prev0 = p.last0; let prev1 = p.last1; let prev3 = p.last3
+    let t3 = prev3 + e
+    p.last0 = x; p.last1 = y; p.last3 = t3
+    if !tp_submit_move(mut p, x, y, z, t3, p.speed, p.line_offset) {
+        p.last0 = prev0; p.last1 = prev1; p.last3 = prev3
+    }
+    (true, end, false)
+}
+
+pub fn tp_feed(mut p: TpPath, data: [u8]) {
+    let n = data.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if p.line_len == 0u64 && !p.line_overflow {
+            // Hoist the run-invariant preconditions out of the tight loop:
+            // `tp_submit_move_planar_fast` never modifies `base0`/`base1`,
+            // `last2`, `cmd2`, `limits`, `speed`, `absolute*`,
+            // `extrude_factor`, `record_*`, `next_barrier` or `next_dwell`,
+            // and preserves `last* == cmd*` on both accept and reject, so
+            // these stay valid until a fallback (`keep_fast == false`)
+            // breaks the loop and they are recomputed here.
+            let xye_ok = p.absolute && !p.absolute_e && p.extrude_factor == 1.0
+            let max_v = p.limits.max_velocity
+            let max_a = p.limits.max_accel
+            let vel = tp_min2(p.speed, max_v)
+            let planar_ok = !p.record_moves && !p.record_deposits && !p.next_barrier && p.next_dwell == 0.0 &&
+                p.last0 == p.cmd0 && p.last1 == p.cmd1 && p.last2 == p.cmd2 && p.last3 == p.cmd3 &&
+                p.speed <= TP_F64_MAX && vel >= 1e-100 && vel <= 1e100 &&
+                max_v > 0.0 && max_v <= TP_F32_MAX && max_a > 0.0 && max_a <= TP_F32_MAX &&
+                std.f64.abs(p.cmd2) <= TP_F32_MAX && vel.to_f32() > 0.0f32 && vel <= TP_F32_MAX * max_a
+            let z = p.last2
+            let base0 = p.base0
+            let base1 = p.base1
+            // Consecutive rigid G1 lines never touch `line_len` / `line_overflow`.
+            if xye_ok {
+                while pos < n {
+                    let fp = tp_try_feed_g1_xye_fast(mut p, data, pos, n, planar_ok, vel, z, base0, base1)
+                    if !fp.0 { break }
+                    let fast_len = fp.1 - pos
+                    p.parsed = p.parsed + fast_len.to_i64() + 1i64
+                    p.line_offset = p.parsed
+                    pos = fp.1 + 1u64
+                    if !fp.2 { break }
+                }
+            }
+            if pos >= n { break }
+            let sp = tp_try_feed_g1_single_pass(mut p, data, pos, n)
+            if sp.0 {
+                let seg_len = sp.1 - pos
+                p.parsed = p.parsed + seg_len.to_i64() + 1i64
+                p.line_offset = p.parsed
+                pos = sp.1 + 1u64
+                continue
+            }
+        }
+        let nl = pos
+        while nl < n && data[nl] != 10u8 { nl = nl + 1u64 }
+        let seg_len = nl - pos
+        if seg_len > 0u64 {
+            if !p.line_overflow {
+                let room = TP_LINE_BYTES_MAX - p.line_len
+                let take = if seg_len < room { seg_len } else { room }
+                for k in 0u64..take {
+                    p.line[p.line_len + k] = data[pos + k]
+                }
+                p.line_len = p.line_len + take
+                if seg_len > room { p.line_overflow = true }
+            }
+            p.parsed = p.parsed + seg_len.to_i64()
+            pos = nl
+        }
+        if nl >= n { break }
+        if !p.line_overflow {
+            tp_run_line(mut p, p.line_len, p.line_offset)
+        }
+        p.line_len = 0u64
+        p.line_overflow = false
+        p.parsed = p.parsed + 1i64
+        p.line_offset = p.parsed
+        pos = pos + 1u64
+    }
+}
+
+// Direct structured move feed into Klipper lookahead (skips ASCII G-code format+parse).
+// Uses exact single-rounding quantization so tp_moves, print_time_us, and tp_hash match --gcode 0-ULP!
+pub fn tp_set_offset(mut p: TpPath, off: i64) {
+    p.line_offset = off
+}
+
+pub fn tp_anchor_pos(mut p: TpPath, x: f64, y: f64, z: f64, f: f64) -> i64 {
+    p.last0 = x; p.last1 = y; p.last2 = z; p.last3 = 0.0
+    p.cmd0 = x; p.cmd1 = y; p.cmd2 = z; p.cmd3 = 0.0
+    let pfi = std.f64.round(f).to_i64()
+    if pfi > 0i64 {
+        tp_set_feed(mut p, pfi.to_f64())
+        pfi
+    } else {
+        -1i64
+    }
+}
+
+@inline(always)
+pub fn tp_direct_submit(
+    mut p: TpPath,
+    knd: u8,
+    x: f64, y: f64, z: f64, e: f64, f: f64,
+    last_f_i: i64,
+) -> i64 {
+    let nf = last_f_i
+    let f_i = f.to_i64()
+    if f_i != nf {
+        tp_set_feed(mut p, f_i.to_f64())
+        nf = f_i
+    }
+    let prev0 = p.last0; let prev1 = p.last1; let prev2 = p.last2; let prev3 = p.last3
+    let t0 = prev0; let t1 = prev1; let t2 = prev2; let t3 = prev3
+    if knd >= MP_WALL_OUTER && knd <= MP_INFILL {
+        t0 = x
+        t1 = y
+        t2 = z
+        t3 = prev3 + (std.f64.round(e * 100000.0) / 100000.0) * p.extrude_factor
+    } else if knd == MP_TRAVEL {
+        t0 = x
+        t1 = y
+        t2 = z
+    } else {
+        t3 = prev3 + (std.f64.round(e * 100000.0) / 100000.0) * p.extrude_factor
+    }
+    p.last0 = t0; p.last1 = t1; p.last2 = t2; p.last3 = t3
+    if !tp_submit_move(mut p, t0, t1, t2, t3, p.speed, p.line_offset) {
+        p.last0 = prev0; p.last1 = prev1; p.last2 = prev2; p.last3 = prev3
+    }
+    nf
+}
+
+pub fn tp_finish(mut p: TpPath) {
+    if p.finished { return }
+    if p.line_len > 0u64 && !p.line_overflow {
+        tp_run_line(mut p, p.line_len, p.line_offset)
+    }
+    p.line_len = 0u64
+    tp_flush(mut p, false)
+    if p.next_dwell > 0.0 {
+        let dwell = tp_min2(p.next_dwell, TP_DWELL_SECONDS_MAX)
+        if !std.f64.is_nan(dwell) && !std.f64.is_infinite(dwell) {
+            let et = p.cursor_time + dwell
+            if !std.f64.is_nan(et) && !std.f64.is_infinite(et) { p.cursor_time = et }
+        }
+    }
+    p.next_dwell = 0.0
+    p.finished = true
+}
+
+@overflow(wrap)
+pub fn tp_hash(p: TpPath) -> u64 {
+    let h = FNV_OFFSET
+    h = fnv_u64_le(h, p.count)
+    h = fnv_u64_le(h, p.deposits.len())
+    let pt_us = (p.cursor_time * 1_000_000.0).to_i64().to_u64()
+    h = fnv_u64_le(h, pt_us)
+    if p.record_moves && p.move_cap > 0u64 {
+        let first = if p.count > p.move_cap { p.count - p.move_cap } else { 0u64 }
+        for i in first..p.count {
+            let m = p.moves[i % p.move_cap]
+            h = fnv_u64_le(h, std.f64.to_bits(m.time))
+            h = fnv_u32_le(h, std.f32.to_bits(m.sx))
+            h = fnv_u32_le(h, std.f32.to_bits(m.sy))
+            h = fnv_u32_le(h, std.f32.to_bits(m.sz))
+            h = fnv_u32_le(h, std.f32.to_bits(m.dx))
+            h = fnv_u32_le(h, std.f32.to_bits(m.dy))
+            h = fnv_u32_le(h, std.f32.to_bits(m.dz))
+            h = fnv_u32_le(h, std.f32.to_bits(m.start_v))
+            h = fnv_u32_le(h, std.f32.to_bits(m.cruise_v))
+            h = fnv_u32_le(h, std.f32.to_bits(m.accel))
+            h = fnv_u32_le(h, std.f32.to_bits(m.accel_t))
+            h = fnv_u32_le(h, std.f32.to_bits(m.cruise_t))
+            h = fnv_u32_le(h, std.f32.to_bits(m.decel_t))
+        }
+    }
+    h
+}
