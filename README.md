@@ -6,7 +6,7 @@ Full reproducible "receipts" repo for the 130-wave overnight optimization sprint
 
 - `src/` + `main.blood` + `package.blood` — Blood `0.0.19` implementation (M1 + M2 + simplification + regions + M3 boolean/Vatti + walls/skins/infill + Klipper G-code emitter + full lookahead toolpath planner + `--direct` + `--tp-par` + `--no-hash`).
 - `odin_cmp/` — Exact algorithmic mirror in Odin (compiled with both upstream Odin+LLVM and `asgard-odin`).
-- `bench_cmp/` — Small comparison helper fixtures.
+- `bench_cmp/` — Repo-local parity verifier and benchmark helper (uses `models/` and `build/f_*`).
 - `bin/asgard-odin` — Prebuilt standalone macOS ARM64 `asgard-odin` binary (`a3f5cf331`, links only against Apple system frameworks), plus `bin/asgard-odin.build.json` and `bin/asgard-odin.sha256`. *(The `hw_asgard` compiler source remains in a private repository; `asgard-odin` needs `ODIN_ROOT` pointing at an upstream Odin standard-library checkout.)*
 - `models/` — 6 binary STL fixtures that fit cleanly under GitHub's file limits (`Su_Laegildah_Low.stl`, `benchy.stl`, `all-in-one-test.stl`, `spiral-vase-smooth.stl`, `spiral-vase.stl`, `stanford-bunny.stl`).
 - `RESULTS.md` — Authoritative W130 8-variant × 15-mode + `245 MB Diaggihl` showdown tables, W111–W130 progression log, reverted experiments, and known compiler gaps.
@@ -35,8 +35,10 @@ For AI agents automating setup and validation, see [AGENTS.md](AGENTS.md).
 shasum -a 256 -c bin/asgard-odin.sha256
 
 # 2. Point ODIN_ROOT at your upstream Odin installation root (the folder containing base/, core/, vendor/)
-export ODIN_BIN="$(command -v odin)"
-export ODIN_ROOT="$("$ODIN_BIN" root)"
+#    Prefer "$ODIN_ROOT/odin" when present so wrapper shims (e.g. hw-odin -> asgard-odin) do not mask upstream Odin+LLVM.
+export ODIN_ROOT="$(odin root)"
+export ODIN_BIN="$([ -x "$ODIN_ROOT/odin" ] && printf '%s' "$ODIN_ROOT/odin" || command -v odin)"
+"$ODIN_BIN" version   # must NOT print asgard-odin
 
 # 3. Build all 3 compilers (into gitignored build/)
 mkdir -p build

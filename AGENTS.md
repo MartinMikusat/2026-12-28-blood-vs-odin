@@ -14,14 +14,16 @@ Use this checklist to clone, build, verify `0-ULP` parity, and reproduce benchma
 
 ```bash
 shasum -a 256 -c bin/asgard-odin.sha256
-export ODIN_BIN="$(command -v odin)"
-export ODIN_ROOT="$("$ODIN_BIN" root)"
-"$ODIN_BIN" version
+# Resolve upstream Odin+LLVM explicitly; prefer "$ODIN_ROOT/odin" when present so
+# wrapper shims (e.g. hw-odin -> asgard-odin) do not mask the LLVM baseline.
+export ODIN_ROOT="$(odin root)"
+export ODIN_BIN="$([ -x "$ODIN_ROOT/odin" ] && printf '%s' "$ODIN_ROOT/odin" || command -v odin)"
+"$ODIN_BIN" version   # must NOT print asgard-odin
 ODIN_ROOT="$ODIN_ROOT" ./bin/asgard-odin version
 blood --version
 ```
 
-Note: `bin/asgard-odin` requires `ODIN_ROOT` to locate the Odin standard library (`base:`, `core:`, `vendor:`).
+Note: `bin/asgard-odin` requires `ODIN_ROOT` to locate the Odin standard library (`base:`, `core:`, `vendor:`). If `command -v odin` resolves to `hw-odin` (which delegates to `asgard-odin`), `"$ODIN_ROOT/odin"` points to the real upstream Odin+LLVM binary.
 
 ## 2. Build All 8 Variants (Optional: Skip PGO for Quick Check)
 

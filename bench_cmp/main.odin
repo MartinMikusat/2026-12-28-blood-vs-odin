@@ -1,10 +1,10 @@
 package main
 
-// Role: Repeatable 13-fixture, 6-variant parity verifier and benchmark runner
-//       for `asgard-odin`, `upstream Odin + LLVM`, and `Blood 0.0.19`.
-// Wiring: Invokes pre-built `/tmp/odin_cmp_{llvm,llvm_nb,asg,asg_nb}` and
-//         `/tmp/blood_{w19c,pgo_use}` binaries (configurable via flags) and
-//         reports exact hashes, median timings, and `vm.loadavg`.
+// Role: Repeatable 7-fixture (synthetic + 6 bundled STLs), 6-variant parity
+//       verifier and benchmark runner for `asgard-odin`, `upstream Odin + LLVM`,
+//       and `Blood 0.0.19`.
+// Wiring: Invokes `build/f_*` binaries produced by the AGENTS.md build steps
+//         and reports exact hashes, median timings, and `vm.loadavg`.
 
 import "core:c/libc"
 import "core:fmt"
@@ -13,28 +13,23 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-FIXTURES :: [13]string{
+FIXTURES :: [7]string{
 	"synthetic",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/spiral-vase.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/all-in-one-test.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/stanford-bunny.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/benchy.stl",
-	"/Users/martin/projects/hw_printer/references/Su_Laegildah_Low.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/c_frame.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/counterbore_block.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/flat_top_cube.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/non_manifold_box.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/overhang_arch.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/thin_fin.stl",
-	"/Users/martin/projects/hw_printer/slicer/.hw-slicer-runtime/ab-fixtures/thin_wall_wedge.stl",
+	"models/spiral-vase.stl",
+	"models/spiral-vase-smooth.stl",
+	"models/all-in-one-test.stl",
+	"models/stanford-bunny.stl",
+	"models/benchy.stl",
+	"models/Su_Laegildah_Low.stl",
 }
 
-LARGE_MODELS :: [5]string{
-	"/Users/martin/projects/hw_printer/slicer/resources/models/spiral-vase.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/all-in-one-test.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/stanford-bunny.stl",
-	"/Users/martin/projects/hw_printer/slicer/resources/models/benchy.stl",
-	"/Users/martin/projects/hw_printer/references/Su_Laegildah_Low.stl",
+LARGE_MODELS :: [6]string{
+	"models/spiral-vase.stl",
+	"models/spiral-vase-smooth.stl",
+	"models/all-in-one-test.stl",
+	"models/stanford-bunny.stl",
+	"models/benchy.stl",
+	"models/Su_Laegildah_Low.stl",
 }
 
 Variant :: struct {
@@ -44,15 +39,17 @@ Variant :: struct {
 }
 
 DEFAULT_VARIANTS :: [6]Variant{
-	{"LLVM-safe", "/tmp/odin_cmp_llvm", false},
-	{"ASG-safe", "/tmp/odin_cmp_asg", false},
-	{"BLOOD-safe", "/tmp/blood_w19c", true},
-	{"BLOOD-pgo", "/tmp/blood_pgo_use", true},
-	{"LLVM-nobc", "/tmp/odin_cmp_llvm_nb", false},
-	{"ASG-nobc", "/tmp/odin_cmp_asg_nb", false},
+	{"LLVM-safe", "./build/f_llvm_safe", false},
+	{"ASG-safe", "./build/f_asg_safe", false},
+	{"BLOOD-safe", "./build/f_blood_safe", true},
+	{"BLOOD-pgo", "./build/f_blood_pgolto", true},
+	{"LLVM-nobc", "./build/f_llvm_nb_lto", false},
+	{"ASG-nobc", "./build/f_asg_nb_lto", false},
 }
 
-foreign libc {
+foreign import c_sys "system:c"
+
+foreign c_sys {
 	popen  :: proc(command: cstring, mode: cstring) -> ^libc.FILE ---
 	pclose :: proc(stream: ^libc.FILE) -> libc.int ---
 }
@@ -114,7 +111,7 @@ run_one :: proc(v: Variant, mode, fixture: string, threads, iters: int) -> (stri
 }
 
 check_parity :: proc(mode: string, threads: int, fused_par: bool) -> bool {
-	fmt.printf("\n=== PARITY 13/13: %s threads=%d ===\n", mode, threads)
+	fmt.printf("\n=== PARITY %d/%d: %s threads=%d ===\n", len(FIXTURES), len(FIXTURES), mode, threads)
 	for fix in FIXTURES {
 		ref_hash := ""
 		ref_snap := ""
