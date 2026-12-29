@@ -16,6 +16,10 @@ Source, fixtures and measurements from the 130-wave overnight optimization sprin
 - `transcript/transcript.jsonl` — Compact Antigravity (`agy`) conversation transcript (**6,251 JSONL lines**) with personal email and account credit balance fields redacted (`[REDACTED_EMAIL]`, `[REDACTED]`).
 - `transcript/wave-log.txt` — Full commit log with diffstats for all 165 commits on `exp/blood-slice`.
 
+## Optional NVS comparison
+
+On Apple Silicon, run `python3 scripts/nvs_compare.py --verify-only` with upstream Odin on `PATH`. The [NVS 0.3.1 experiment](nvs/README.md) includes the compiler and checks the one-worker hybrid against LLVM Odin on all six models, including every G-code byte and planner record. It runs separately from the eight-variant showdown.
+
 ## Tested Environment
 
 - **Host:** Apple Silicon ARM64 macOS (Darwin)
