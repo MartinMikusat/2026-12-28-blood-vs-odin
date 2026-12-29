@@ -1,0 +1,45 @@
+--- a/fused_e2e32.odin
++++ b/fused_e2e32.odin
+@@ -1635,6 +1635,8 @@
+ 	init_vis_gen: u8,
+ 	out: ^Topo_Result,
+ ) -> (i32, u32, u8) {
++	kernel: Layer_Context
++	start_layers(&kernel)
+ 	cur_stamp := init_stamp
+ 	cur_vis_gen := init_vis_gen
+ 	open_total := u64(0)
+@@ -1664,28 +1666,13 @@
+ 		} else {
+ 			cur_stamp += 1
+ 		}
+-		cap := u64(16)
+-		target := cnt * 2 + cnt
+-		for cap < target {
+-			cap <<= 1
+-		}
+-		mask := cap - 1
+-
+-		nv, min_x, max_x, min_y, max_y := e32_cluster_layer(seg_mut, base, cnt, mask, cur_stamp, ht, ux, uy, seg_ab)
++		nv, min_x, max_x, min_y, max_y := run_layer(
++			&kernel, seg_mut[base:base+cnt], cur_stamp, ht, seg_ab, ux, uy, pk, pt, uord, uinv)
+ 		pure_deg2 := nv == cnt
+-		x_span := u64(i64(max_x) - i64(min_x))
+-		y_span := u64(i64(max_y) - i64(min_y))
+-		if !e32_pack_verts(uord, uinv, pk, pt, ux, uy, nv, min_x, min_y, x_span, y_span) {
+-			for i in 0 ..< nv {
+-				uord[i] = u32(i)
+-			}
+-			e32_sort_verts_fallback(uord, ux, uy, nv)
+-			for r in 0 ..< nv {
+-				uinv[u64(uord[r])] = u32(r)
+-			}
+-		}
+ 		if pure_deg2 {
+-			pure_deg2 = e32_remap_and_adj(nv, cnt, sentinel, uinv, seg_ab, adj0, adj1)
++			if nvs_layer_remap(&kernel.state, layer_view(uinv[:nv]),
++				layer_view(seg_ab[:cnt]), layer_view(adj0[:nv]), layer_view(adj1[:nv]),
++				&pure_deg2) != 0 { intrinsics.trap() }
+ 		}
+ 		if pure_deg2 {
+ 			lim32: i32 = 1_000_000

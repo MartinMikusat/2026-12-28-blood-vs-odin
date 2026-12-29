@@ -1,0 +1,34 @@
+--- a/pipeline_e2e.odin
++++ b/pipeline_e2e.odin
+@@ -4,2 +4,3 @@
+ import "core:os"
++import "core:mem"
+ import "core:time"
+@@ -88,2 +89,3 @@
+ 	for ri in 0 ..< total_runs {
++		clear(&commits)
+ 		t0 := time.tick_now()
+@@ -168,2 +170,3 @@
+ 		tp_finish(&tp)
++		if u64(len(commits)) != 2 * tp.count { return 1 }
+ 		t5 := time.tick_now()
+@@ -191,3 +194,4 @@
+ 	if len(gcode_out_path) > 0 {
+-		_ = os.write_entire_file(gcode_out_path, gc.bytes[:])
++		if os.write_entire_file(gcode_out_path, gc.bytes[:]) != nil { return 1 }
++		if os.write_entire_file(fmt.tprintf("%s.plan", gcode_out_path), mem.slice_data_cast([]u8, commits[:])) != nil { return 1 }
+ 	}
+--- a/toolpath.odin
++++ b/toolpath.odin
+@@ -1294,2 +1294,3 @@
+ 			}
++			append(&commits, u64(m.offset), transmute(u64)end_time)
+ 			if log_dt && m.offset != 0 {
+@@ -1322,2 +1323,3 @@
+ // Move.set_junction, then appends the timed move to the ring.
++commits: [dynamic]u64
+ tp_commit :: proc(
+@@ -1367,2 +1369,3 @@
+ 	if !(abs(end_time) <= TP_F64_FINITE_MAX) {return}
++	append(&commits, u64(m.offset), transmute(u64)end_time)
+ 	// Inline the growing fast path of `append` so the per-move dt log costs no call into

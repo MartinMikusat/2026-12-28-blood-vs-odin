@@ -8,3 +8,5 @@ build/
 pgo_asg/
 pgo_blood/
 __pycache__/
+
+.nvs/

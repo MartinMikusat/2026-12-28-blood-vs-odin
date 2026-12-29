@@ -1,0 +1,5 @@
+# nvs.lock: written by nvs build. Do not edit.
+capsule = "motion"
+source = "fnv64:c59c57e484957c73"
+abi = "fnv64:5482cfbbae294f1f"
+nvs = "0.3.1"

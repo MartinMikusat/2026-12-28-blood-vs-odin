@@ -1,0 +1,126 @@
+schema_version = 4
+id = "nvs-e32"
+enforced = true
+
+[[declarations]]
+id = "inv:nvs-e32:native-cluster"
+category = "behavioral"
+rule = "The exported layer kernel assigns IDs once per stamp and ranks both signed axes correctly."
+why = "The Odin loop walk consumes the rank permutation and remapped edges."
+governed_targets = []
+targets = [
+    { file = "nvs/layer/capsule.nvs", symbol = "intern" },
+    { file = "nvs/layer/capsule.nvs", symbol = "cluster" },
+]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:native-cluster:stamp"
+runner = "ivi"
+test = "same_slot"
+capsule = "nvs/layer"
+timeout_secs = 10
+mutation = "Ignore the previous layer's stamp."
+patch = { file = "nvs/layer/capsule.nvs", symbol = "intern", find = "item >> 32 != stamp", replace = "item >> 32 == 0" }
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:native-cluster:spread"
+runner = "ivi"
+test = "maximum_spread"
+capsule = "nvs/layer"
+timeout_secs = 10
+mutation = "Toggle the rank payload at the bucket boundary."
+patch = { file = "nvs/layer/capsule.nvs", symbol = "cluster", find = "sorted[dst] = keys[i];", replace = "sorted[dst] = keys[i] ^ 1;" }
+
+[[declarations]]
+id = "inv:nvs-e32:native-remap"
+category = "behavioral"
+rule = "With V equal to E, two incidences per vertex must be recorded in order. Even a failed degree check leaves all endpoints ranked."
+why = "The fallback uses identity ranks after the fast path has touched the edges."
+governed_targets = []
+targets = [{ file = "nvs/layer/capsule.nvs", symbol = "remap" }]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:native-remap:order"
+runner = "ivi"
+test = "cycle_and_spur"
+capsule = "nvs/layer"
+timeout_secs = 10
+mutation = "Drop the previous incidence at the start of an edge."
+patch = { file = "nvs/layer/capsule.nvs", symbol = "remap", find = "first[a] = second[a];", replace = "first[a] = i.to_u32();" }
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:native-remap:stale"
+runner = "ivi"
+test = "cycle_and_spur"
+capsule = "nvs/layer"
+timeout_secs = 10
+mutation = "Keep stale first incidences at vertices with no endpoints."
+patch = { file = "nvs/layer/capsule.nvs", symbol = "remap", find = "first[i] = 0xffffffff;", replace = "first[i] = 0;" }
+
+[[declarations]]
+id = "inv:nvs-e32:signature"
+category = "behavioral"
+rule = "Only matching nonempty full-program signatures can be measured."
+why = "A changed topology count invalidates the run even with a matching geometry hash."
+governed_targets = []
+targets = [{ file = "scripts/nvs_compare.py", symbol = "matching" }]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:signature:counts"
+runner = "command"
+command_id = "python-invariant"
+test = "scripts.test_nvs_compare.ComparisonTests.test_integration_signature"
+timeout_secs = 10
+mutation = "Accept a signature even if it differs."
+patch = { file = "scripts/nvs_compare.py", symbol = "matching", find = "value != expected", replace = "False" }
+
+[[declarations]]
+id = "inv:nvs-e32:modal-ranges"
+category = "behavioral"
+rule = "A repeated move range may not cross a change in kind, layer, height or feed. Its final offset is the length of the borrowed slices."
+why = "A hidden feed change silently gives the planner a different velocity."
+governed_targets = []
+targets = [{ file = "nvs/motion/capsule.nvs", symbol = "runs" }]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:modal-ranges:feed"
+runner = "ivi"
+test = "boundaries"
+capsule = "nvs/motion"
+timeout_secs = 10
+mutation = "Ignore an isolated feed change."
+patch = { file = "nvs/motion/capsule.nvs", symbol = "runs", find = "feed[i] ^ feed[j]", replace = "feed[i] ^ feed[i]" }
+
+[[declarations]]
+id = "inv:nvs-e32:motion-outputs"
+category = "behavioral"
+rule = "Both the complete stream and every planner offset and end time must be identical."
+why = "Summary hashes alone can miss changed intermediate planner states."
+governed_targets = []
+targets = [{ file = "scripts/nvs_compare.py", symbol = "compare_outputs" }]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:motion-outputs:records"
+runner = "command"
+command_id = "python-invariant"
+test = "scripts.test_nvs_compare.ComparisonTests.test_motion_artifacts"
+timeout_secs = 10
+mutation = "Ignore differences in the planner records."
+patch = { file = "scripts/nvs_compare.py", symbol = "compare_outputs", find = "not cmp(left, right, shallow=False)", replace = "(left == ref and not cmp(left, right, shallow=False))" }
+
+[[declarations]]
+id = "inv:nvs-e32:archive"
+category = "behavioral"
+rule = "The bundled compiler must match its recorded SHA-256 digest before extraction."
+why = "A damaged or different compiler cannot reproduce the comparison."
+governed_targets = []
+targets = [{ file = "scripts/nvs_compare.py", symbol = "verify_digest" }]
+
+[[declarations.proofs]]
+id = "proof:nvs-e32:archive:changed"
+runner = "command"
+command_id = "python-invariant"
+test = "scripts.test_nvs_compare.ComparisonTests.test_changed_archive"
+timeout_secs = 10
+mutation = "Accept any archive."
+patch = { file = "scripts/nvs_compare.py", symbol = "verify_digest", find = "actual != expected", replace = "False" }
