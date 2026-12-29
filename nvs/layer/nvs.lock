@@ -1,0 +1,5 @@
+# nvs.lock: written by nvs build. Do not edit.
+capsule = "layer"
+source = "fnv64:a7efde0ef0275a3e"
+abi = "fnv64:94e6ff8dbc67fbbd"
+nvs = "0.3.1"

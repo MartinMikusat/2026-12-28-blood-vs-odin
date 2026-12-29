@@ -1,0 +1,44 @@
+capsule motion;
+
+invariant same_modal_state {
+    "Each range is nonempty, covers consecutive moves exactly once and has one kind, layer, height bit pattern and feed bit pattern.";
+    governs runs;
+    proven_by boundaries;
+}
+
+test boundaries {
+    let kind: List<u8> = [1, 1, 1, 2, 2, 2, 2, 2];
+    let layer: List<u32> = [0, 0, 0, 0, 1, 1, 1, 1];
+    let z: List<u64> = [0, 0, 0, 0, 0, 0x8000000000000000, 0x8000000000000000, 0x8000000000000000];
+    let f: List<u64> = [4, 4, 4, 4, 4, 4, 5, 5];
+    let mut ends: List<u64> = [9, 9, 9, 9, 9, 9, 9, 9];
+    assert runs(&kind, &layer, &z, &f, &mut ends) == 5;
+    assert ends == [3, 4, 5, 6, 8, 9, 9, 9];
+    let empty: List<u64> = [];
+    let no_layer: List<u32> = [];
+    let no_kind: List<u8> = [];
+    assert runs(&no_kind, &no_layer, &empty, &empty, &mut ends) == 0;
+    assert runs(&[6], &[1], &[9], &[4], &mut ends) == 1 && ends[0] == 1;
+}
+
+// Height and feed are opaque IEEE-754 words. Even a change of signed
+// zero starts a new range. The consumer handles its first move normally.
+pub export fn runs(kind: &[u8], layer: &[u32], z: &[u64], feed: &[u64], ends: &mut [u64]) -> u64 {
+    let n = kind.len();
+    assert layer.len() == n && z.len() == n && feed.len() == n && ends.len() >= n;
+    if n == 0 { return 0; }
+    let mut count: u64 = 0;
+    let mut i: u64 = 1;
+    while i < kind.len() {
+        let j = i - 1;
+        let change = (kind[i] ^ kind[j]).to_u64() | (layer[i] ^ layer[j]).to_u64() |
+            (z[i] ^ z[j]) | (feed[i] ^ feed[j]);
+        if change != 0 {
+            ends[count] = i;
+            count += 1;
+        }
+        i += 1;
+    }
+    ends[count] = n;
+    count + 1
+}

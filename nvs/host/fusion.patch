@@ -1,0 +1,123 @@
+--- a/gcode_klipper.odin
++++ b/gcode_klipper.odin
+@@ -300,7 +300,11 @@
+ }
+ 
+ gc_buf_fixed3_h :: #force_inline proc(buf: []u8, v: f64, hh0: u64) -> (int, u64) {
+-	scaled_i := i64(hw_round_f64(v * 1000.0))
++	return gc_scaled3_h(buf, i64(hw_round_f64(v * 1000.0)), hh0)
++}
++
++gc_scaled3_h :: #force_inline proc(buf: []u8, token: i64, hh0: u64) -> (int, u64) {
++	scaled_i := token
+ 	p := FNV_PRIME
+ 	d2 := raw_data(GC_DIGITS2)
+ 	#no_bounds_check {
+@@ -357,7 +361,11 @@
+ }
+ 
+ gc_buf_fixed5_h :: #force_inline proc(buf: []u8, v: f64, hh0: u64) -> (int, u64) {
+-	scaled_i := i64(hw_round_f64(v * 100000.0))
++	return gc_scaled5_h(buf, i64(hw_round_f64(v * 100000.0)), hh0)
++}
++
++gc_scaled5_h :: #force_inline proc(buf: []u8, token: i64, hh0: u64) -> (int, u64) {
++	scaled_i := token
+ 	p := FNV_PRIME
+ 	d2 := raw_data(GC_DIGITS2)
+ 	#no_bounds_check {
+@@ -468,7 +476,7 @@
+ 	}
+ }
+ 
+-gc_emit_klipper :: proc(mp: ^Motion_Plan, layer_count: u32, out: ^Gcode_Result) -> i32 {
++gc_emit_klipper :: proc(mp: ^Motion_Plan, layer_count: u32, out: ^Gcode_Result, tp: ^Tp_Path = nil) -> i32 {
+ 	clear(&out.bytes)
+ 	// Hoist the plan slices once: the emit loop then indexes locals instead of re-derefing `mp`
+ 	// for every field on every command.
+@@ -530,7 +538,11 @@
+ 	cur_z_um := i64(-1_000_000)
+ 	fan_on := false
+ 
+-	for i in 0 ..< n {
++	ranges: Motion_Ranges
++	if tp != nil { motion_start(&ranges) }
++	stop := 0
++	for i := 0; i < n; i += 1 {
++		if tp != nil && i == stop { stop = motion_end(&ranges, mp, i) }
+ 		#no_bounds_check {
+ 			// One growth test per move covers the worst case of this iteration (layer comment +
+ 			// fan + type comment + move ≈ 180 bytes, so 256 slack is always enough).
+@@ -646,6 +658,36 @@
+ 			h = gc_fold_u8(h, '\n')
+ 			dn += 1
+ 			cmds += 1
++			// Parse the first command and every modal transition using the original parser.
++			// Repeated extrusion lines use exactly the integers the formatter just printed.
++			if tp != nil && knd >= MP_WALL_OUTER && knd <= MP_INFILL && i+1 < stop {
++				tp_feed(tp, dst[int(tp.parsed):dn])
++				if motion_ready(tp) {
++					for i+1 < stop && dn+256 <= dcap {
++						i += 1
++						x3 := i64(hw_round_f64(mx[i] * 1000.0))
++						y3 := i64(hw_round_f64(my[i] * 1000.0))
++						e5 := i64(hw_round_f64(me[i] * 100000.0))
++						(^u32)(&dst[dn])^ = 0x58203147
++						h = gc_fold_u32(h, 0x58203147)
++						dn += 4
++						r, h = gc_scaled3_h(dst[dn:dcap], x3, h); dn += r
++						(^u16)(&dst[dn])^ = 0x5920
++						h = gc_fold_u16(h, 0x5920)
++						dn += 2
++						r, h = gc_scaled3_h(dst[dn:dcap], y3, h); dn += r
++						(^u16)(&dst[dn])^ = 0x4520
++						h = gc_fold_u16(h, 0x4520)
++						dn += 2
++						r, h = gc_scaled5_h(dst[dn:dcap], e5, h); dn += r
++						dst[dn] = '\n'
++						h = gc_fold_u8(h, '\n')
++						dn += 1
++						cmds += 1
++						if !motion_submit(tp, x3, y3, e5, dn) { break }
++					}
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -659,6 +701,7 @@
+ 	cmds += 1
+ 	raw_out.len = dn
+ 
++	if tp != nil { tp_feed(tp, dst[int(tp.parsed):dn]) }
+ 	out.cmd_count = cmds
+ 	out.gcode_hash = h
+ 	return 0
+--- a/pipeline_e2e.odin
++++ b/pipeline_e2e.odin
+@@ -155,15 +155,21 @@
+ 		}
+ 		t3 := time.tick_now()
+ 
+-		grc := gc_emit_klipper_par(&mp, u32(layer_n), threads, &gc)
++		tp: Tp_Path
++		tp_init(&tp, 64, tp_default_limits(), context.allocator, false, false)
++		grc: i32
++		if threads == 1 {
++			grc = gc_emit_klipper(&mp, u32(layer_n), &gc, &tp)
++		} else {
++			grc = gc_emit_klipper_par(&mp, u32(layer_n), threads, &gc)
++			if grc == 0 { tp_feed(&tp, gc.bytes[:]) }
++		}
+ 		if grc != 0 {
++			tp_destroy(&tp)
+ 			fmt.eprintfln("gcode: gc_emit_klipper failed rc=%d", grc)
+ 			return 1
+ 		}
+ 		t4 := time.tick_now()
+ 
+-		tp: Tp_Path
+-		tp_init(&tp, 64, tp_default_limits(), context.allocator, false, false)
+-		tp_feed(&tp, gc.bytes[:])
+ 		tp_finish(&tp)
+ 		t5 := time.tick_now()

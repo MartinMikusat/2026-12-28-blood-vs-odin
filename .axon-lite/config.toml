@@ -1,0 +1,32 @@
+schema_version = 2
+authority = "git"
+target_branch = "main"
+subscription_packs = []
+
+[ivi]
+packs_dir = ".axon-lite/invariants"
+
+[assurance]
+text_anchors = "refuse"
+environment_allow = [
+    "PATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "SDKROOT",
+    "HOME",
+    "GOPATH",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOFLAGS",
+    "GOROOT",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+]
+
+[[assurance.commands]]
+id = "python-invariant"
+program = "python3"
+args = ["-m", "unittest", "{test}"]
+report = "unittest"
